@@ -37,7 +37,7 @@ pub const ALL_PROBE_ELEMENTS: &[ProbeFeature] = &[
     ProbeFeature::AlphaBlending,
     ProbeFeature::LinearGradient,
     ProbeFeature::ImageNearest,
-    ProbeFeature::Filter,
+    ProbeFeature::GaussianBlur,
     ProbeFeature::ImageBilinear,
     ProbeFeature::OpacityLayer,
     ProbeFeature::Blending,
@@ -84,8 +84,8 @@ pub enum ProbeFeature {
     LinearGradient,
     /// Drawing an image with nearest-neighbor sampling.
     ImageNearest,
-    /// Applying a filter effect.
-    Filter,
+    /// Applying a Gaussian blur filter.
+    GaussianBlur,
     /// Drawing an image with bilinear sampling.
     ImageBilinear,
     /// Drawing within a layer with reduced opacity.
@@ -195,7 +195,7 @@ pub trait ProbeRenderer {
     fn set_paint(&mut self, paint: PaintType);
     fn fill_path(&mut self, path: &BezPath);
     fn fill_rect(&mut self, rect: &Rect);
-    fn fill_blurred_rounded_rect(&mut self, rect: &Rect, radius: f32, std_dev: f32, invert: bool);
+    fn fill_blurred_rounded_rect(&mut self, rect: &Rect, radius: f32, std_dev: f32);
     fn push_layer(&mut self, blend_mode: Option<BlendMode>, opacity: Option<f32>);
     fn push_filter_layer(&mut self, filter: Filter);
     fn pop_layer(&mut self);
@@ -247,7 +247,7 @@ fn reference_data(feature: ProbeFeature) -> &'static [u8; CELL_DATA_LEN] {
         ProbeFeature::AlphaBlending => include_bytes!("../assets/probe_alpha_blending.rgba"),
         ProbeFeature::LinearGradient => include_bytes!("../assets/probe_linear_gradient.rgba"),
         ProbeFeature::ImageNearest => include_bytes!("../assets/probe_image_nearest.rgba"),
-        ProbeFeature::Filter => include_bytes!("../assets/probe_filter.rgba"),
+        ProbeFeature::GaussianBlur => include_bytes!("../assets/probe_gaussian_blur.rgba"),
         ProbeFeature::ImageBilinear => include_bytes!("../assets/probe_image_bilinear.rgba"),
         ProbeFeature::OpacityLayer => include_bytes!("../assets/probe_opacity_layer.rgba"),
         ProbeFeature::Blending => include_bytes!("../assets/probe_blending.rgba"),
@@ -413,7 +413,7 @@ fn draw_probe_element(
             ctx.fill_rect(&rect);
         }
         ProbeFeature::ImageNearest => draw_centered_image(ctx, cell, image_nearest),
-        ProbeFeature::Filter => {
+        ProbeFeature::GaussianBlur => {
             draw_blurred_rect(ctx, centered_rect(cell, 10.0, 10.0));
         }
         ProbeFeature::ImageBilinear => draw_centered_image(ctx, cell, image_bilinear),
@@ -425,7 +425,7 @@ fn draw_probe_element(
         ProbeFeature::DropShadow => draw_drop_shadow_rect(ctx, cell),
         ProbeFeature::BlurredRoundedRect => {
             ctx.set_paint(css::REBECCA_PURPLE.into());
-            ctx.fill_blurred_rounded_rect(&centered_rect(cell, 8.0, 8.0), 2.0, 0.75, false);
+            ctx.fill_blurred_rounded_rect(&centered_rect(cell, 8.0, 8.0), 2.0, 0.75);
         }
         ProbeFeature::RadialGradient => {
             let rect = centered_rect(cell, RECT_SIZE, RECT_SIZE);
@@ -488,10 +488,7 @@ fn draw_transformed_rect(ctx: &mut impl ProbeRenderer, rect: Rect) {
 }
 
 fn draw_blurred_rect(ctx: &mut impl ProbeRenderer, rect: Rect) {
-    let blur = Filter::from_primitive(FilterPrimitive::GaussianBlur {
-        std_deviation: 0.5,
-        edge_mode: EdgeMode::None,
-    });
+    let blur = Filter::from_primitive(FilterPrimitive::gaussian_blur(0.5, EdgeMode::None));
     ctx.push_filter_layer(blur);
     ctx.set_paint(css::REBECCA_PURPLE.into());
     ctx.fill_rect(&rect);

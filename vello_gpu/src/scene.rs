@@ -11,6 +11,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 use core::ops::Range;
+#[cfg(feature = "text")]
+use glifo::HintCacheConfig;
 use vello_common::blurred_rounded_rect::BlurredRoundedRectangle;
 use vello_common::clip::{ClipRef, ClipShape};
 use vello_common::encode::{EncodeExt, EncodedPaint, invert_paint_transform};
@@ -28,6 +30,7 @@ use vello_common::peniko::color::palette::css::BLACK;
 use vello_common::peniko::{BlendMode, Fill, GradientKind};
 use vello_common::record::{CommandRecorder, Drawable, LayerClip, LayerProps, PoppedLayer};
 use vello_common::render_state::RenderState;
+use vello_common::reset::ResetOptions;
 use vello_common::strip::Strip;
 use vello_common::strip_generator::{GenerationMode, StripGenerator, StripStorage};
 use vello_common::transforms::{RootTransforms, Transforms};
@@ -113,6 +116,8 @@ impl Drawable for RecordedDraw {
 pub struct RenderSettings {
     pub(crate) level: Level,
     pub(crate) memory_settings: MemorySettings,
+    #[cfg(feature = "text")]
+    pub(crate) hint_cache_config: HintCacheConfig,
     #[cfg(feature = "wgpu")]
     pub(crate) pipeline_cache: Option<wgpu::PipelineCache>,
 }
@@ -139,6 +144,16 @@ impl RenderSettings {
         self
     }
 
+    /// Sets how many glyph hinting instances the renderer's resources cache.
+    ///
+    /// See [`HintCacheConfig::max_instances`] for how to choose the limit.
+    #[cfg(feature = "text")]
+    #[must_use]
+    pub fn with_hint_cache_config(mut self, config: HintCacheConfig) -> Self {
+        self.hint_cache_config = config;
+        self
+    }
+
     /// Sets the cache used when creating the wgpu render pipelines.
     ///
     /// A cache can substantially reduce startup times, especially on low-tier devices.
@@ -155,8 +170,8 @@ impl RenderSettings {
 /// Settings controlling usage of GPU memory.
 #[derive(Copy, Clone, Debug, Default)]
 pub struct MemorySettings {
-    /// Configuration for the atlas holding uploaded images.
-    pub image_atlas_config: AtlasConfig,
+    /// Configuration for the atlas holding cached glyphs.
+    pub glyph_atlas_config: AtlasConfig,
     /// Configuration for intermediate layer and scratch textures.
     pub layers_config: LayersConfig,
 }
@@ -232,6 +247,8 @@ impl Default for RenderSettings {
         Self {
             level: Level::try_detect().unwrap_or(Level::baseline()),
             memory_settings: MemorySettings::default(),
+            #[cfg(feature = "text")]
+            hint_cache_config: HintCacheConfig::default(),
             #[cfg(feature = "wgpu")]
             pipeline_cache: None,
         }
@@ -262,6 +279,8 @@ pub struct Scene {
     filter: Option<Filter>,
     /// The command recorder.
     pub(crate) recorder: CommandRecorder<RecordedDraw>,
+    /// SIMD level used for strip generation.
+    level: Level,
 }
 
 impl Scene {
@@ -287,6 +306,7 @@ impl Scene {
             strip_storage: RefCell::new(StripStorage::new(GenerationMode::Append)),
             filter: None,
             recorder: CommandRecorder::new(width, height),
+            level,
         }
     }
 
@@ -578,20 +598,10 @@ impl Scene {
 
     /// Fill a blurred rectangle with the given corner radius and standard deviation.
     ///
-    /// When `invert` is `true`, the inverse (`1 - alpha`) of the blur coverage is painted: the
-    /// paint is fully opaque outside the blurred rectangle and fades to transparent inside it. This
-    /// can be used to implement inset box shadows.
-    ///
     /// This operation uses the current transform and paint transform. Like Vello CPU, it only
     /// uses solid paints; non-solid paints fall back to black.
     #[track_caller]
-    pub fn fill_blurred_rounded_rect(
-        &mut self,
-        rect: &Rect,
-        radius: f32,
-        std_dev: f32,
-        invert: bool,
-    ) {
+    pub fn fill_blurred_rounded_rect(&mut self, rect: &Rect, radius: f32, std_dev: f32) {
         if !cfg!(feature = "blurred_rounded_rect") {
             panic!("blurred rounded rectangles require the `blurred_rounded_rect` feature");
         }
@@ -602,25 +612,12 @@ impl Scene {
 
         self.with_optional_filter_or_blend_layer(|ctx| {
             let rect = rect.abs();
-            let color = match ctx.render_state.paint {
-                PaintType::Solid(s) => s,
-                _ => BLACK,
-            };
-            let blurred_rect = BlurredRoundedRectangle {
-                rect,
-                color,
-                radius,
-                std_dev,
-                invert,
+            let Some(paint) = ctx.encode_blurred_rounded_rect(rect, radius, std_dev, false) else {
+                return;
             };
 
             let kernel_size = 2.5 * std_dev;
             let inflated_rect = rect.inflate(f64::from(kernel_size), f64::from(kernel_size));
-            let transform = ctx.effective_paint_transform();
-            let Some(paint) = blurred_rect.encode_into(&mut ctx.encoded_paints, transform, None)
-            else {
-                return;
-            };
 
             if let Some(bounds) = ctx.fast_rect_bounds(&inflated_rect) {
                 ctx.recorder
@@ -649,6 +646,91 @@ impl Scene {
                 );
             }
         });
+    }
+
+    /// Fill `path` with a blurred rounded rectangle with the given corner radius and standard
+    /// deviation.
+    ///
+    /// This effectively draws the blurred rounded rectangle clipped to `path`. If just the blurred
+    /// rounded rectangle is desired without clipping, use the simpler
+    /// [`Self::fill_blurred_rounded_rect`], which will be easier to use for many users.
+    ///
+    /// `path` is filled using the current fill rule.
+    ///
+    /// The blurred rounded rectangle is `rect` with its corners rounded by `radius`, blurred by
+    /// a gaussian filter with a standard deviation of `std_dev`. Negative values of `std_dev`
+    /// are treated as zero.
+    ///
+    /// When `invert` is `false`, the paint is applied with the coverage (`alpha`) of the blurred
+    /// rounded rectangle. Points which are more than approximately 2.5 times `std_dev` outside
+    /// of the edges of `rect` will not be perceptibly painted to, but calculations will still
+    /// be performed for them. So for performance reasons, `path` should not extend further
+    /// than that.
+    ///
+    /// When `invert` is `true`, the inverse (`1 - alpha`) of that coverage is applied instead.
+    /// The coverage then falls off towards the inside of `rect`, and is effectively full at
+    /// all points of `path` which are more than approximately 2.5 times `std_dev` outside of
+    /// the edges of `rect`. This means that the extent of the painted area is determined only
+    /// by `path`, which can extend as far beyond `rect` as is needed.
+    /// This can be used to implement inset box shadows, by using the box as `path`, the box
+    /// shrunk by the spread of the shadow and translated by its offset as `rect`, and the
+    /// corner radius of the box reduced by the spread as `radius`.
+    ///
+    /// This operation uses the current transform and paint transform. Like Vello CPU, it only
+    /// uses solid paints; non-solid paints fall back to black.
+    #[track_caller]
+    pub fn fill_blurred_rounded_rect_in(
+        &mut self,
+        path: &BezPath,
+        rect: &Rect,
+        radius: f32,
+        std_dev: f32,
+        invert: bool,
+    ) {
+        if !cfg!(feature = "blurred_rounded_rect") {
+            panic!("blurred rounded rectangles require the `blurred_rounded_rect` feature");
+        }
+
+        if !self.paint_transform_has_area() {
+            return;
+        }
+
+        self.with_optional_filter_or_blend_layer(|ctx| {
+            let Some(paint) = ctx.encode_blurred_rounded_rect(rect.abs(), radius, std_dev, invert)
+            else {
+                return;
+            };
+            ctx.fill_path_with(
+                path,
+                ctx.effective_path_transform(),
+                ctx.render_state.fill_rule,
+                paint,
+                ctx.aliasing_threshold,
+            );
+        });
+    }
+
+    fn encode_blurred_rounded_rect(
+        &mut self,
+        rect: Rect,
+        radius: f32,
+        std_dev: f32,
+        invert: bool,
+    ) -> Option<Paint> {
+        let color = match self.render_state.paint {
+            PaintType::Solid(s) => s,
+            _ => BLACK,
+        };
+        let blurred_rect = BlurredRoundedRectangle {
+            rect,
+            color,
+            radius,
+            std_dev,
+            invert,
+        };
+
+        let transform = self.effective_paint_transform();
+        blurred_rect.encode_into(&mut self.encoded_paints, transform, None)
     }
 
     /// Creates a builder for drawing a run of glyphs that have the same attributes.
@@ -894,14 +976,6 @@ impl Scene {
         }
     }
 
-    /// Reset the scene and update its size.
-    pub fn reset_and_resize(&mut self, width: u16, height: u16) {
-        self.width = width;
-        self.height = height;
-
-        self.reset();
-    }
-
     /// Reset scene to default values.
     pub fn reset(&mut self) {
         self.viewport_state.reset(self.width, self.height);
@@ -916,6 +990,18 @@ impl Scene {
         self.aliasing_threshold = None;
         self.recorder.reset(self.width, self.height);
         self.filter = None;
+    }
+
+    /// Reset the scene according to `options`.
+    pub fn reset_with(&mut self, options: ResetOptions) {
+        let (width, height) = options.size.unwrap_or((self.width, self.height));
+        if options.shrink {
+            *self = Self::new_with(width, height, self.level);
+        } else {
+            self.width = width;
+            self.height = height;
+            self.reset();
+        }
     }
 
     /// Get the width of the render context.
@@ -965,8 +1051,8 @@ impl vello_common::probe::ProbeRenderer for Scene {
         Self::fill_rect(self, rect);
     }
 
-    fn fill_blurred_rounded_rect(&mut self, rect: &Rect, radius: f32, std_dev: f32, invert: bool) {
-        Self::fill_blurred_rounded_rect(self, rect, radius, std_dev, invert);
+    fn fill_blurred_rounded_rect(&mut self, rect: &Rect, radius: f32, std_dev: f32) {
+        Self::fill_blurred_rounded_rect(self, rect, radius, std_dev);
     }
 
     fn push_layer(&mut self, blend_mode: Option<BlendMode>, opacity: Option<f32>) {
@@ -1011,7 +1097,7 @@ fn assert_paint_supported(paint: &PaintType, tint: Option<Tint>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{RecordedDraw, Scene};
+    use super::{RecordedDraw, ResetOptions, Scene};
     #[cfg(all(feature = "text", feature = "full_image_support"))]
     use crate::resources::Resources;
     #[cfg(all(feature = "text", feature = "full_image_support"))]
@@ -1064,22 +1150,27 @@ mod tests {
     }
 
     #[test]
-    fn reset_and_resize_updates_scene_size() {
-        let mut scene = Scene::new(8, 4);
+    fn reset_with_size_updates_scene_size() {
+        for shrink in [false, true] {
+            let mut scene = Scene::new(8, 4);
 
-        scene.reset_and_resize(4, 8);
-        assert_eq!(scene.width(), 4);
-        assert_eq!(scene.height(), 8);
-        assert_eq!(scene.recorder.scene_size.width(), 4);
-        assert_eq!(scene.recorder.scene_size.height(), 8);
+            scene.reset_with(ResetOptions {
+                size: Some((4, 8)),
+                shrink,
+            });
+            assert_eq!(scene.width(), 4);
+            assert_eq!(scene.height(), 8);
+            assert_eq!(scene.recorder.scene_size.width(), 4);
+            assert_eq!(scene.recorder.scene_size.height(), 8);
 
-        scene.set_paint(BLUE);
-        scene.fill_rect(&Rect::new(0.0, 0.0, 8.0, 8.0));
+            scene.set_paint(BLUE);
+            scene.fill_rect(&Rect::new(0.0, 0.0, 8.0, 8.0));
 
-        let RecordedDraw::Rect(rect) = &scene.recorder.draws[0] else {
-            panic!("expected a recorded rectangle");
-        };
-        assert_eq!(rect.rect, Rect::new(0.0, 0.0, 4.0, 8.0));
+            let RecordedDraw::Rect(rect) = &scene.recorder.draws[0] else {
+                panic!("expected a recorded rectangle");
+            };
+            assert_eq!(rect.rect, Rect::new(0.0, 0.0, 4.0, 8.0));
+        }
     }
 
     #[test]
@@ -1122,7 +1213,10 @@ mod tests {
         }];
 
         let mut scene = Scene::new(200, 200);
-        let mut resources = Resources::new(vello_common::multi_atlas::AtlasConfig::default());
+        let mut resources = Resources::new(
+            vello_common::multi_atlas::AtlasConfig::default(),
+            crate::HintCacheConfig::default(),
+        );
         let mut triangle = BezPath::new();
         triangle.move_to((10.0, 10.0));
         triangle.line_to((90.0, 50.0));

@@ -53,8 +53,8 @@ preprocessing and GPU rendering:
 - `full_image_support` (enabled by default): If this feature is disabled, only
   external textures using `TextureRegion::Full` with nearest or bilinear
   sampling and opacity are supported. Enabling this feature also adds support
-  for uploaded images, glyph atlas caching, bicubic sampling, cropped external
-  textures, and colored or alpha-mask tints.
+  for glyph atlas caching, bicubic sampling, cropped external textures, and
+  colored or alpha-mask tints.
 - `gradient_sweep` (enabled by default): Enables rendering of sweep gradients
 - `wgpu_external_texture` (enabled by default): Adds a WGSL `texture_external`
   binding when the wgpu device has `wgpu::Features::EXTERNAL_TEXTURE` enabled,
@@ -154,10 +154,10 @@ Contributions are welcome by pull request. The [Rust code of conduct] applies.
 Licensed under either of
 
 - Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or
-  <http://www.apache.org/licenses/LICENSE-2.0>)
+  <https://www.apache.org/licenses/LICENSE-2.0>)
 - MIT license ([LICENSE-MIT](LICENSE-MIT) or
-  <http://opensource.org/licenses/MIT>)
+  <https://opensource.org/license/mit>)
 
 at your option.
 
-[Rust code of conduct]: https://www.rust-lang.org/policies/code-of-conduct
+[Rust code of conduct]: https://rust-lang.org/policies/code-of-conduct/

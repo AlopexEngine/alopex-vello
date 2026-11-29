@@ -1,10 +1,10 @@
 // Copyright 2026 the Vello Authors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
-use crate::render::webgl::resource::{Buffer, Framebuffer, Renderbuffer, SyncFence};
+use crate::render::webgl::gl::resource::{Buffer, Framebuffer, Renderbuffer, SyncFence};
+use crate::render::webgl::resources::create_texture_storage;
 use crate::render::webgl::{
     WebGlOperation, WebGlProbeOperation, WebGlResultExt, WebGlTextureBindings,
-    create_texture_storage,
 };
 use crate::target::RootTarget;
 use crate::{ClearSettings, RenderError, RenderSize, Scene, TargetInit, WebGlError, WebGlRenderer};
@@ -86,7 +86,7 @@ impl WebGlRenderer {
         let render_size = RenderSize { width, height };
         // Check whether the canvas framebuffer was configured by the user to
         // hold a depth buffer, and apply the same to the probe.
-        let use_depth_buffer = self.programs.resources.drawing_buffer_uses_depth_buffer;
+        let use_depth_buffer = self.resources.drawing_buffer_uses_depth_buffer;
 
         let probe_texture = create_texture_storage(
             &self.gl,
@@ -167,6 +167,7 @@ impl WebGlRenderer {
                 &texture_bindings,
                 Some(&probe_texture),
                 (0, 0),
+                false,
             )
         })?;
 
@@ -217,16 +218,6 @@ impl WebGlPendingProbe {
             &readback,
         );
         readback.copy_to(pixmap.data_as_u8_slice_mut());
-
-        // Need to flip the resulting image upside down.
-        let row_len = usize::from(self.width) * 4;
-        let height = usize::from(self.height);
-        let pixels = pixmap.data_as_u8_slice_mut();
-        for row in 0..height / 2 {
-            let opposite_row = height - 1 - row;
-            let (top, bottom) = pixels.split_at_mut(opposite_row * row_len);
-            top[row * row_len..(row + 1) * row_len].swap_with_slice(&mut bottom[..row_len]);
-        }
 
         Probe::from_actual(pixmap, &self.elements)
     }
