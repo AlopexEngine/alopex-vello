@@ -30,6 +30,31 @@ use vello_encoding::{
 // - What happens when we pass a transform matrix with NaN values to the Scene?
 // - What happens if a push_layer isn't matched by a pop_layer?
 
+/// A paint that the host composites in a floating-point render target. The fallback
+/// drawing stays in the ordinary encoding for renderers that consume SDR scenes.
+#[derive(Clone)]
+pub struct CompositeDraw {
+    /// Index in this scene's draw tag stream.
+    pub index: usize,
+    /// Identity of the recorded geometry across retained scene replay.
+    pub identity: u64,
+    /// Local-to-device placement, including transforms applied by retained parents.
+    pub transform: Affine,
+    /// Conservative local bounds, when supplied by the geometry.
+    pub bounds: Option<Rect>,
+    /// Linear RGBA or a host-owned external texture identity.
+    pub paint: CompositePaint,
+}
+
+/// Paint source for a retained draw composited by the host.
+#[derive(Clone)]
+pub enum CompositePaint {
+    /// Straight, extended linear sRGB.
+    Solid([f32; 4]),
+    /// Texture sampled at natural pixel size.
+    Texture(u64),
+}
+
 /// The main datatype for rendering graphics.
 ///
 /// A `Scene` stores a sequence of drawing commands, their context, and the
@@ -44,10 +69,17 @@ use vello_encoding::{
 #[derive(Clone, Default)]
 pub struct Scene {
     encoding: Encoding,
+    composite_draws: Vec<CompositeDraw>,
     #[cfg(feature = "bump_estimate")]
     estimator: vello_encoding::BumpEstimator,
 }
 static_assertions::assert_impl_all!(Scene: Send, Sync);
+
+fn next_composite_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
 
 impl Scene {
     /// Creates a new scene.
@@ -58,8 +90,55 @@ impl Scene {
     /// Removes all content from the scene.
     pub fn reset(&mut self) {
         self.encoding.reset();
+        self.composite_draws.clear();
         #[cfg(feature = "bump_estimate")]
         self.estimator.reset();
+    }
+
+    /// Floating-point paint boundaries in painter's order.
+    pub fn composite_draws(&self) -> &[CompositeDraw] {
+        &self.composite_draws
+    }
+
+    fn record_extended(
+        &mut self,
+        brush: BrushRef<'_>,
+        alpha: f32,
+        transform: Affine,
+        bounds: impl FnOnce() -> Option<Rect>,
+    ) {
+        if let BrushRef::Solid(color) = brush {
+            if color.components[..3]
+                .iter()
+                .any(|v| !(0.0..=1.0).contains(v))
+            {
+                let mut linear = color.convert::<peniko::color::LinearSrgb>().components;
+                linear[3] *= alpha;
+                self.composite_draws.push(CompositeDraw {
+                    index: self.encoding.draw_tags.len(),
+                    identity: next_composite_id(),
+                    transform,
+                    bounds: bounds(),
+                    paint: CompositePaint::Solid(linear),
+                });
+            }
+        }
+    }
+
+    /// Records a fallback image and its external texture slot together.
+    pub fn draw_external_image(&mut self, image: ImageBrushRef<'_>, transform: Affine, id: u64) {
+        let index = self.encoding.draw_tags.len();
+        let bounds = Rect::new(0., 0., image.image.width as f64, image.image.height as f64);
+        self.draw_image(image, transform);
+        if self.encoding.draw_tags.len() > index {
+            self.composite_draws.push(CompositeDraw {
+                index,
+                identity: next_composite_id(),
+                transform,
+                bounds: Some(bounds),
+                paint: CompositePaint::Texture(id),
+            });
+        }
     }
 
     /// Tally up the bump allocator estimate for the current state of the encoding,
@@ -333,6 +412,8 @@ impl Scene {
             {
                 self.encoding.swap_last_path_tags();
             }
+            let brush = brush.into();
+            self.record_extended(brush, 1.0, transform, || Some(shape.bounding_box()));
             self.encoding.encode_brush(brush, 1.0);
             #[cfg(feature = "bump_estimate")]
             self.estimator
@@ -377,6 +458,13 @@ impl Scene {
                 {
                     self.encoding.swap_last_path_tags();
                 }
+                let brush = brush.into();
+                self.record_extended(brush, 1.0, transform, || {
+                    Some(shape.bounding_box().inflate(
+                        style.width * style.miter_limit.max(1.),
+                        style.width * style.miter_limit.max(1.),
+                    ))
+                });
                 self.encoding.encode_brush(brush, 1.0);
             }
         } else {
@@ -460,6 +548,15 @@ impl Scene {
     /// This is an O(N) operation.
     pub fn append(&mut self, other: &Self, transform: Option<Affine>) {
         let t = transform.as_ref().map(Transform::from_kurbo);
+        let offset = self.encoding.draw_tags.len();
+        self.composite_draws
+            .extend(other.composite_draws.iter().cloned().map(|mut draw| {
+                draw.index += offset;
+                if let Some(transform) = transform {
+                    draw.transform = transform * draw.transform;
+                }
+                draw
+            }));
         self.encoding.append(&other.encoding, &t);
         #[cfg(feature = "bump_estimate")]
         self.estimator.append(&other.estimator, t.as_ref());
@@ -472,6 +569,7 @@ impl From<Encoding> for Scene {
         // removed at some point - see https://github.com/linebender/vello/issues/541
         Self {
             encoding,
+            composite_draws: Vec::new(),
             #[cfg(feature = "bump_estimate")]
             estimator: vello_encoding::BumpEstimator::default(),
         }
@@ -652,6 +750,61 @@ impl<'a> DrawGlyphs<'a> {
         let index = resources.glyph_runs.len();
         resources.glyph_runs.push(self.run.clone());
         resources.patches.push(Patch::GlyphRun { index });
+        let bounds = if matches!(self.brush, BrushRef::Solid(c) if c.components[..3].iter().any(|x| !(0.0..=1.0).contains(x)))
+        {
+            let coords: Vec<_> = resources.normalized_coords[self.run.normalized_coords.clone()]
+                .iter()
+                .map(|v| skrifa::instance::NormalizedCoord::from_bits(*v))
+                .collect();
+            let font =
+                skrifa::FontRef::from_index(self.run.font.data.as_ref(), self.run.font.index)
+                    .unwrap();
+            let metrics =
+                font.glyph_metrics(Size::new(self.run.font_size), LocationRef::new(&coords));
+            let transform = self
+                .run
+                .glyph_transform
+                .map(|t| t.to_kurbo())
+                .unwrap_or(Affine::IDENTITY);
+            let padding = match &self.run.style {
+                peniko::Style::Stroke(s) => s.width * s.miter_limit.max(1.0),
+                _ => 0.0,
+            } + self
+                .run
+                .font_embolden
+                .amount
+                .xx
+                .abs()
+                .max(self.run.font_embolden.amount.yy.abs())
+                * self.run.font_embolden.miter_limit;
+            resources.glyphs[self.run.glyphs.clone()]
+                .iter()
+                .try_fold(None, |bounds: Option<Rect>, g| {
+                    let b = metrics.bounds(GlyphId::new(g.id))?;
+                    let place = Affine::translate((f64::from(g.x), f64::from(g.y)))
+                        * Affine::scale_non_uniform(1., -1.)
+                        * transform;
+                    let b = place.transform_rect_bbox(
+                        Rect::new(
+                            b.x_min.into(),
+                            b.y_min.into(),
+                            b.x_max.into(),
+                            b.y_max.into(),
+                        )
+                        .inflate(padding, padding),
+                    );
+                    Some(Some(bounds.map_or(b, |prev| prev.union(b))))
+                })
+                .flatten()
+        } else {
+            None
+        };
+        self.scene.record_extended(
+            self.brush,
+            self.brush_alpha,
+            self.run.transform.to_kurbo(),
+            || bounds,
+        );
         self.scene
             .encoding
             .encode_brush(self.brush, self.brush_alpha);
