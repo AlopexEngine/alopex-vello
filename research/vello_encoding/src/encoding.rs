@@ -4,12 +4,12 @@
 use crate::DrawBeginClip;
 
 use super::{
-    DrawBlurRoundedRect, DrawColor, DrawImage, DrawLinearGradient, DrawRadialGradient,
+    DrawBlurRoundedRect, DrawColor, DrawColorF32, DrawImage, DrawLinearGradient, DrawRadialGradient,
     DrawSweepGradient, DrawTag, Glyph, GlyphRun, NormalizedCoord, Patch, PathEncoder, PathTag,
     Style, Transform,
 };
 
-use peniko::color::{DynamicColor, palette};
+use peniko::color::{DynamicColor, LinearSrgb, palette};
 use peniko::kurbo::{Shape, Stroke};
 use peniko::{
     BrushRef, ColorStop, Extend, Fill, GradientKind, ImageBrushRef, ImageSampler,
@@ -282,7 +282,13 @@ impl Encoding {
                 } else {
                     color
                 };
-                self.encode_color(color);
+                // Range is tested on straight sRGB: the transfer function fixes 0 and 1, and
+                // premultiplication can pull an extended channel back into `[0, 1]`.
+                if color.components.iter().any(|&c| c < 0.0 || c > 1.0) {
+                    self.encode_color_f32(color.convert::<LinearSrgb>().premultiply().components);
+                } else {
+                    self.encode_color(color);
+                }
             }
             BrushRef::Gradient(gradient) => match gradient.kind {
                 GradientKind::Linear(LinearGradientPosition { start, end }) => {
@@ -350,6 +356,17 @@ impl Encoding {
         self.draw_tags.push(DrawTag::COLOR);
         let DrawColor { rgba } = color;
         self.draw_data.push(rgba);
+    }
+
+    /// Encodes an extended-range solid color brush.
+    ///
+    /// `rgba` is premultiplied linear sRGB and is not clamped.
+    pub fn encode_color_f32(&mut self, rgba: [f32; 4]) {
+        self.draw_tags.push(DrawTag::COLOR_F32);
+        self.draw_data
+            .extend_from_slice(bytemuck::cast_slice(bytemuck::bytes_of(&DrawColorF32 {
+                rgba,
+            })));
     }
 
     /// Encodes a linear gradient brush.

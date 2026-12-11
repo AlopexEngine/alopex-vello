@@ -90,6 +90,9 @@ impl ImageCache {
     }
 
     pub(crate) fn images(&self) -> Images<'_> {
+        if self.map.is_empty() {
+            return Images::default();
+        }
         Images {
             width: self.atlas.size().width as u32,
             height: self.atlas.size().height as u32,
@@ -156,6 +159,12 @@ impl ImageCache {
     pub(crate) fn mark_dirty(&mut self, image: &ImageData) {
         if let Some(resident) = self.map.get_mut(&image.data.id()) {
             resident.dirty = true;
+        }
+    }
+
+    pub(crate) fn remove(&mut self, id: u64) {
+        if let Some(resident) = self.map.remove(&id) {
+            self.atlas.deallocate(resident.alloc_id);
         }
     }
 

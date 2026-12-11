@@ -39,6 +39,12 @@ struct Config {
     segments_size: u32,
     blend_size: u32,
     ptcl_size: u32,
+
+    // Scalar fields preserve the layout of the Rust config.
+    base_r_linear: f32,
+    base_g_linear: f32,
+    base_b_linear: f32,
+    base_a_linear: f32,
 }
 
 // Geometry of tiles and bins

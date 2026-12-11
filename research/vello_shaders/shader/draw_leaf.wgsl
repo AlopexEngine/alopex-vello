@@ -108,7 +108,8 @@ fn main(
         }
         let dd = config.drawdata_base + m.scene_offset;
         let di = m.info_offset;
-        if tag_word == DRAWTAG_FILL_COLOR || tag_word == DRAWTAG_FILL_LIN_GRADIENT ||
+        if tag_word == DRAWTAG_FILL_COLOR || tag_word == DRAWTAG_FILL_COLOR_F32 ||
+            tag_word == DRAWTAG_FILL_LIN_GRADIENT ||
             tag_word == DRAWTAG_FILL_RAD_GRADIENT || tag_word == DRAWTAG_FILL_SWEEP_GRADIENT ||
             tag_word == DRAWTAG_FILL_IMAGE || tag_word == DRAWTAG_BEGIN_CLIP || tag_word == DRAWTAG_BLURRED_ROUNDED_RECT
         {
@@ -128,7 +129,7 @@ fn main(
                 transform = read_transform(config.transform_base, bbox.trans_ix);
             }
             switch tag_word {
-                case DRAWTAG_FILL_COLOR: {
+                case DRAWTAG_FILL_COLOR, DRAWTAG_FILL_COLOR_F32: {
                     info[di] = draw_flags;
                 }
                 case DRAWTAG_BEGIN_CLIP: {

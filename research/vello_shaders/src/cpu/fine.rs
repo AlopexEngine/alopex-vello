@@ -3,7 +3,10 @@
 
 use vello_encoding::{ConfigUniform, PathSegment, Tile};
 
-use super::{CMD_COLOR, CMD_END, CMD_FILL, CMD_JUMP, CMD_SOLID, CpuTexture, PTCL_INITIAL_ALLOC};
+use super::{
+    CMD_COLOR, CMD_COLOR_F32, CMD_END, CMD_FILL, CMD_JUMP, CMD_SOLID, CpuTexture,
+    PTCL_INITIAL_ALLOC,
+};
 
 // These should also move into a common area
 const TILE_WIDTH: usize = 16;
@@ -162,6 +165,31 @@ fn fine_main(
                         }
                     }
                     cmd_ix += 2;
+                }
+                CMD_COLOR_F32 => {
+                    let base = (cmd_ix + 1) as usize;
+                    let fg: [f32; 4] = core::array::from_fn(|j| f32::from_bits(ptcl[base + j]));
+                    let a = fg[3];
+                    let mut fg = fg;
+                    for channel in &mut fg[..3] {
+                        let straight = *channel / a.max(1e-6);
+                        let v = straight.abs();
+                        let encoded = if v <= 0.0031308 {
+                            12.92 * v
+                        } else {
+                            1.055 * v.powf(1.0 / 2.4) - 0.055
+                        };
+                        *channel = encoded.copysign(straight) * a;
+                    }
+                    let fg = fg.map(|value| (value.clamp(0.0, 1.0) * 255.0).round() / 255.0);
+                    for i in 0..TILE_SIZE {
+                        let ai = area[i];
+                        let fg_i = [fg[0] * ai, fg[1] * ai, fg[2] * ai, fg[3] * ai];
+                        for j in 0..4 {
+                            rgba[i][j] = rgba[i][j] * (1.0 - fg_i[3]) + fg_i[j];
+                        }
+                    }
+                    cmd_ix += 5;
                 }
                 CMD_JUMP => {
                     cmd_ix = ptcl[(cmd_ix + 1) as usize];

@@ -25,7 +25,7 @@ use vello::wgpu::{
     self, BufferDescriptor, BufferUsages, CommandEncoderDescriptor, Extent3d, TexelCopyBufferInfo,
     TextureDescriptor, TextureFormat, TextureUsages,
 };
-use vello::{RendererOptions, Scene, util::block_on_wgpu};
+use vello::{RendererOptions, Scene, util::block_on_wgpu, RenderOutputFormat};
 
 fn main() -> Result<()> {
     #[cfg(not(target_arch = "wasm32"))]
@@ -152,6 +152,7 @@ async fn render(mut scenes: SceneSet, index: usize, args: &Args) -> Result<()> {
         width,
         height,
         antialiasing_method: vello::AaConfig::Area,
+        output: vello::RenderOutputFormat::SdrRgba8,
     };
     let mut scene = Scene::new();
     scene.append(&fragment, Some(transform));

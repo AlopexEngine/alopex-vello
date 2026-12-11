@@ -9,7 +9,7 @@ use vello::kurbo::{Affine, Circle, Ellipse, Line, RoundedRect, Stroke};
 use vello::peniko::Color;
 use vello::peniko::color::palette;
 use vello::util::{RenderContext, RenderSurface};
-use vello::{AaConfig, Renderer, RendererOptions, Scene};
+use vello::{AaConfig, Renderer, RendererOptions, Scene, RenderOutputFormat};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::WindowEvent;
@@ -153,6 +153,7 @@ impl ApplicationHandler for SimpleVelloApp {
                             width,
                             height,
                             antialiasing_method: AaConfig::Msaa16,
+                            output: RenderOutputFormat::SdrRgba8,
                         },
                     )
                     .expect("failed to render to surface");

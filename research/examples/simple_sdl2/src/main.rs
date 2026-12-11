@@ -17,7 +17,7 @@ use vello::kurbo::{Affine, Circle, Ellipse, Line, RoundedRect, Stroke};
 use vello::peniko::Color;
 use vello::peniko::color::palette;
 use vello::util::{RenderContext, RenderSurface};
-use vello::{AaConfig, Renderer, RendererOptions, Scene};
+use vello::{AaConfig, Renderer, RendererOptions, Scene, RenderOutputFormat};
 
 use vello::wgpu;
 
@@ -80,6 +80,7 @@ fn main() {
                     width,
                     height,
                     antialiasing_method: AaConfig::Msaa16,
+                    output: RenderOutputFormat::SdrRgba8,
                 },
             )
             .expect("failed to render to surface");
@@ -127,6 +128,7 @@ fn create_vello_renderer(render_cx: &RenderContext, surface: &RenderSurface<'_>)
             antialiasing_support: vello::AaSupport::all(),
             num_init_threads: NonZeroUsize::new(1),
             pipeline_cache: None,
+            support_linear_hdr: false,
         },
     )
     .expect("Couldn't create renderer")

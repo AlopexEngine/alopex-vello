@@ -18,6 +18,8 @@ struct DrawMonoid {
 // version of the draw monoid.
 const DRAWTAG_NOP = 0u;
 const DRAWTAG_FILL_COLOR = 0x44u;
+// Scene data is premultiplied linear sRGB as four f32 words.
+const DRAWTAG_FILL_COLOR_F32 = 0x50u;
 const DRAWTAG_FILL_LIN_GRADIENT = 0x114u;
 const DRAWTAG_FILL_RAD_GRADIENT = 0x29cu;
 const DRAWTAG_FILL_SWEEP_GRADIENT = 0x254u;

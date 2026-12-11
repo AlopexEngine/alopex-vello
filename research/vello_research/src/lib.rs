@@ -295,6 +295,25 @@ pub enum Error {
     #[error("wgpu Error from scope")]
     WgpuErrorFromScope(#[from] wgpu::Error),
 
+    /// The render target's format does not match [`RenderParams::output`].
+    #[cfg(feature = "wgpu")]
+    #[error("Render target has format {actual:?}, but the requested output needs {expected:?}")]
+    TargetFormatMismatch {
+        expected: wgpu::TextureFormat,
+        actual: wgpu::TextureFormat,
+    },
+
+    /// [`RenderOutputFormat::LinearRgba16Float`] was requested from a renderer created without
+    /// [`RendererOptions::support_linear_hdr`].
+    #[cfg(feature = "wgpu")]
+    #[error("Renderer was not created with `support_linear_hdr`")]
+    LinearHdrNotSupported,
+
+    /// An image override cannot be uploaded to its atlas.
+    #[cfg(feature = "wgpu")]
+    #[error("Incompatible Vello image override")]
+    InvalidImageOverride,
+
     /// Failed to create [`GpuProfiler`].
     /// See [`wgpu_profiler::CreationError`] for more information.
     #[cfg(feature = "wgpu-profiler")]
@@ -322,17 +341,11 @@ pub(crate) type Result<T, E = Error> = std::result::Result<T, E>;
 /// This is an assumption which is known to be limiting, and is planned to change.
 #[cfg(feature = "wgpu")]
 pub struct Renderer {
-    #[cfg_attr(
-        not(feature = "hot_reload"),
-        expect(
-            dead_code,
-            reason = "Options are only used to reinitialise on a hot reload"
-        )
-    )]
+    #[cfg(feature = "hot_reload")]
     options: RendererOptions,
     engine: WgpuEngine,
     resolver: Resolver,
-    image_atlas: Option<recording::ImageProxy>,
+    image_atlas: [Option<recording::ImageProxy>; 2],
     shaders: FullShaders,
     #[cfg(feature = "debug_layers")]
     debug: debug::DebugRenderer,
@@ -356,6 +369,7 @@ static_assertions::assert_impl_all!(Renderer: Send);
 /// Parameters used in a single render that are configurable by the client.
 ///
 /// These are used in [`Renderer::render_to_texture`].
+#[derive(Clone)]
 pub struct RenderParams {
     /// The background color applied to the target. This value is only applicable to the full
     /// pipeline.
@@ -368,6 +382,32 @@ pub struct RenderParams {
     /// The anti-aliasing algorithm. The selected algorithm must have been initialized while
     /// constructing the `Renderer`.
     pub antialiasing_method: AaConfig,
+
+    /// The pixel format and color encoding of the render target.
+    pub output: RenderOutputFormat,
+}
+
+/// The pixel format and color encoding written by fine rasterization.
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub enum RenderOutputFormat {
+    /// Straight-alpha sRGB-encoded `Rgba8Unorm`, blended in sRGB space and clamped to `[0, 1]`.
+    #[default]
+    SdrRgba8,
+    /// Premultiplied linear sRGB `Rgba16Float`, blended in linear space.
+    /// Color channels may exceed `1.0`.
+    ///
+    /// Requires [`RendererOptions::support_linear_hdr`].
+    LinearRgba16Float,
+}
+
+impl RenderOutputFormat {
+    #[cfg(feature = "wgpu")]
+    fn texture_format(self) -> wgpu::TextureFormat {
+        match self {
+            Self::SdrRgba8 => wgpu::TextureFormat::Rgba8Unorm,
+            Self::LinearRgba16Float => wgpu::TextureFormat::Rgba16Float,
+        }
+    }
 }
 
 #[cfg(feature = "wgpu")]
@@ -404,6 +444,10 @@ pub struct RendererOptions {
     ///
     /// For much more discussion of expected usage patterns, see the documentation on that type.
     pub pipeline_cache: Option<wgpu::PipelineCache>,
+
+    /// Also compile the fine rasterization permutations needed for
+    /// [`RenderOutputFormat::LinearRgba16Float`], for each enabled AA mode.
+    pub support_linear_hdr: bool,
 }
 
 #[cfg(feature = "wgpu")]
@@ -417,6 +461,7 @@ impl Default for RendererOptions {
             #[cfg(not(target_os = "macos"))]
             num_init_threads: None,
             pipeline_cache: None,
+            support_linear_hdr: false,
         }
     }
 }
@@ -445,10 +490,11 @@ impl Renderer {
         let debug = debug::DebugRenderer::new(device, wgpu::TextureFormat::Rgba8Unorm, &mut engine);
 
         Ok(Self {
+            #[cfg(feature = "hot_reload")]
             options,
             engine,
             resolver: Resolver::new(),
-            image_atlas: None,
+            image_atlas: [None; 2],
             shaders,
             #[cfg(feature = "debug_layers")]
             debug,
@@ -459,11 +505,22 @@ impl Renderer {
         })
     }
 
+    /// Enables linear FP16 output for an initialized antialiasing mode without replacing the renderer.
+    pub fn enable_linear_hdr(&mut self, device: &Device, aa: AaConfig) -> Result<()> {
+        self.shaders.enable_linear_hdr(device, &mut self.engine, aa)
+    }
+
     /// Renders a scene to the target texture.
     ///
     /// The texture is assumed to be of the specified dimensions and have been created with
     /// the [`wgpu::TextureFormat::Rgba8Unorm`] format and the [`wgpu::TextureUsages::STORAGE_BINDING`]
     /// flag set.
+    ///
+    /// When [`RenderParams::output`] is [`RenderOutputFormat::LinearRgba16Float`], the texture
+    /// must instead have the [`wgpu::TextureFormat::Rgba16Float`] format (still with
+    /// `STORAGE_BINDING`), and the renderer must have enabled HDR via
+    /// [`RendererOptions::support_linear_hdr`] or [`Renderer::enable_linear_hdr`]. Otherwise [`Error::TargetFormatMismatch`] or
+    /// [`Error::LinearHdrNotSupported`] is returned.
     ///
     /// If you want to render Vello content to a surface (such as in a UI toolkit), you have two options:
     /// 1) Render to an intermediate texture, which is the same size as the surface.
@@ -481,6 +538,7 @@ impl Renderer {
         texture: &TextureView,
         params: &RenderParams,
     ) -> Result<()> {
+        self.validate_output(texture, params)?;
         let (recording, target) = render::render_full(
             scene,
             &mut self.resolver,
@@ -516,6 +574,21 @@ impl Renderer {
         Ok(())
     }
 
+    fn validate_output(&self, texture: &TextureView, params: &RenderParams) -> Result<()> {
+        if params.output != RenderOutputFormat::LinearRgba16Float {
+            return Ok(());
+        }
+        if !self.shaders.supports_linear_hdr(params.antialiasing_method) {
+            return Err(Error::LinearHdrNotSupported);
+        }
+        let expected = params.output.texture_format();
+        let actual = texture.texture().format();
+        if actual != expected {
+            return Err(Error::TargetFormatMismatch { expected, actual });
+        }
+        Ok(())
+    }
+
     /// Overwrite `image` with `texture`.
     ///
     /// Most users should prefer [`register_texture`](Self::register_texture), which
@@ -524,6 +597,9 @@ impl Renderer {
     /// `texture` must have the [`wgpu::TextureFormat::Rgba8Unorm`] format and
     /// the [`wgpu::TextureUsages::COPY_SRC`] flag set. The `Rgba8UnormSrgb` format
     /// might also be supported, but this is not tested.
+    ///
+    /// Premultiplied linear `Rgba16Float` is also supported through `COPY_SRC` or, for a
+    /// whole 2D image, `TEXTURE_BINDING`.
     ///
     /// The given `Texture`'s data will be copied into the slot in Vello's image
     /// atlas where the image would be placed each frame.
@@ -540,7 +616,12 @@ impl Renderer {
         image: &ImageData,
         texture: Option<wgpu::TexelCopyTextureInfoBase<wgpu::Texture>>,
     ) -> Option<wgpu::TexelCopyTextureInfoBase<wgpu::Texture>> {
-        self.resolver.mark_image_dirty(image);
+        self.resolver.set_image_is_linear(
+            image,
+            texture
+                .as_ref()
+                .is_some_and(|source| source.texture.format() == wgpu::TextureFormat::Rgba16Float),
+        );
         match texture {
             Some(texture) => self.engine.image_overrides.insert(image.data.id(), texture),
             None => self.engine.image_overrides.remove(&image.data.id()),
@@ -611,15 +692,22 @@ impl Renderer {
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let mut engine = WgpuEngine::new(self.options.use_cpu, self.options.pipeline_cache.clone());
         // We choose not to initialise these shaders in parallel, to ensure the error scope works correctly
-        let shaders = shaders::full_shaders(device, &mut engine, &self.options)?;
+        let mut shaders = shaders::full_shaders(device, &mut engine, &self.options)?;
+        for aa in [AaConfig::Area, AaConfig::Msaa8, AaConfig::Msaa16] {
+            if self.shaders.supports_linear_hdr(aa) {
+                shaders.enable_linear_hdr(device, &mut engine, aa)?;
+            }
+        }
         #[cfg(feature = "debug_layers")]
         let debug = debug::DebugRenderer::new(device, wgpu::TextureFormat::Rgba8Unorm, &mut engine);
         let error = scope.pop().await;
         if let Some(error) = error {
             return Err(error.into());
         }
+        engine.image_overrides = std::mem::take(&mut self.engine.image_overrides);
         self.engine = engine;
-        self.image_atlas = None;
+        self.resolver.reset_image_atlases();
+        self.image_atlas = [None; 2];
         self.shaders = shaders;
         #[cfg(feature = "debug_layers")]
         {
@@ -724,6 +812,7 @@ impl Renderer {
         texture: &TextureView,
         params: &RenderParams,
     ) -> Result<RenderResult> {
+        self.validate_output(texture, params)?;
         let mut render = Render::new();
         let encoding = scene.encoding();
         // TODO: turn this on; the download feature interacts with CPU dispatch.

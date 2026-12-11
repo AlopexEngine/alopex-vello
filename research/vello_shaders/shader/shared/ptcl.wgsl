@@ -23,6 +23,8 @@ const CMD_BEGIN_CLIP = 10u;
 const CMD_END_CLIP = 11u;
 const CMD_JUMP = 12u;
 const CMD_BLUR_RECT = 13u;
+// Followed by premultiplied linear sRGB as four f32 words.
+const CMD_COLOR_F32 = 14u;
 
 // The individual PTCL structs are written here, but read/write is by
 // hand in the relevant shaders
@@ -107,6 +109,7 @@ struct CmdImage {
     quality: u32,
     alpha: f32,
     alpha_type: u32,
+    linear: bool,
 }
 
 struct CmdEndClip {

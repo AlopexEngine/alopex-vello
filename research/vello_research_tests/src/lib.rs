@@ -41,7 +41,7 @@ use vello::wgpu::{
     self, BufferDescriptor, BufferUsages, CommandEncoderDescriptor, Extent3d, TexelCopyBufferInfo,
     TextureDescriptor, TextureFormat, TextureUsages,
 };
-use vello::{AaConfig, RendererOptions, Scene, util::RenderContext, util::block_on_wgpu};
+use vello::{AaConfig, RendererOptions, Scene, util::RenderContext, util::block_on_wgpu, RenderOutputFormat};
 
 mod compare;
 mod snapshot;
@@ -118,6 +118,7 @@ pub async fn get_scene_image(
             num_init_threads: NonZeroUsize::new(1),
             antialiasing_support: std::iter::once(params.anti_aliasing).collect(),
             pipeline_cache: None,
+            support_linear_hdr: false,
         },
     )
     .or_else(|_| bail!("Got non-Send/Sync error from creating renderer"))?;
@@ -128,6 +129,7 @@ pub async fn get_scene_image(
         width,
         height,
         antialiasing_method: params.anti_aliasing,
+        output: RenderOutputFormat::SdrRgba8,
     };
     let size = Extent3d {
         width,

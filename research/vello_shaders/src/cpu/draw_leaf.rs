@@ -41,6 +41,7 @@ fn draw_leaf_main(
             let dd = config.layout.draw_data_base + m.scene_offset;
             let di = m.info_offset as usize;
             if tag_word == DrawTag::COLOR
+                || tag_word == DrawTag::COLOR_F32
                 || tag_word == DrawTag::LINEAR_GRADIENT
                 || tag_word == DrawTag::RADIAL_GRADIENT
                 || tag_word == DrawTag::SWEEP_GRADIENT
@@ -52,7 +53,7 @@ fn draw_leaf_main(
                 let transform = Transform::read(config.layout.transform_base, bbox.trans_ix, scene);
                 let draw_flags = bbox.draw_flags;
                 match tag_word {
-                    DrawTag::COLOR => {
+                    DrawTag::COLOR | DrawTag::COLOR_F32 => {
                         info[di] = draw_flags;
                     }
                     DrawTag::LINEAR_GRADIENT => {

@@ -9,7 +9,7 @@ use vello_encoding::{
 };
 
 use super::{
-    CMD_BEGIN_CLIP, CMD_BLUR_RECT, CMD_COLOR, CMD_END, CMD_END_CLIP, CMD_FILL, CMD_IMAGE, CMD_JUMP,
+    CMD_BEGIN_CLIP, CMD_BLUR_RECT, CMD_COLOR, CMD_COLOR_F32, CMD_END, CMD_END_CLIP, CMD_FILL, CMD_IMAGE, CMD_JUMP,
     CMD_LIN_GRAD, CMD_RAD_GRAD, CMD_SOLID, CMD_SWEEP_GRAD, CpuBinding, PTCL_INITIAL_ALLOC,
 };
 
@@ -107,6 +107,21 @@ impl TileState {
         self.write(ptcl, 0, CMD_COLOR);
         self.write(ptcl, 1, rgba_color);
         self.cmd_offset += 2;
+    }
+
+    fn write_color_f32(
+        &mut self,
+        config: &ConfigUniform,
+        bump: &mut BumpAllocators,
+        ptcl: &mut [u32],
+        rgba: &[u32],
+    ) {
+        self.alloc_cmd(5, config, bump, ptcl);
+        self.write(ptcl, 0, CMD_COLOR_F32);
+        for (i, &word) in rgba.iter().enumerate() {
+            self.write(ptcl, 1 + i as u32, word);
+        }
+        self.cmd_offset += 5;
     }
 
     fn write_image(
@@ -288,6 +303,11 @@ fn coarse_main(
                                 tile_state.write_path(config, bump, ptcl, tile, draw_flags);
                                 let rgba_color = scene[dd as usize];
                                 tile_state.write_color(config, bump, ptcl, rgba_color);
+                            }
+                            DrawTag::COLOR_F32 => {
+                                tile_state.write_path(config, bump, ptcl, tile, draw_flags);
+                                let rgba = &scene[dd as usize..dd as usize + 4];
+                                tile_state.write_color_f32(config, bump, ptcl, rgba);
                             }
                             DrawTag::IMAGE => {
                                 tile_state.write_path(config, bump, ptcl, tile, draw_flags);

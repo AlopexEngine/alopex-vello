@@ -75,6 +75,7 @@ pub struct Scene {
 }
 static_assertions::assert_impl_all!(Scene: Send, Sync);
 
+#[allow(dead_code)]
 fn next_composite_id() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -103,42 +104,22 @@ impl Scene {
     fn record_extended(
         &mut self,
         brush: BrushRef<'_>,
-        alpha: f32,
-        transform: Affine,
-        bounds: impl FnOnce() -> Option<Rect>,
+        _alpha: f32,
+        _transform: Affine,
+        _bounds: impl FnOnce() -> Option<Rect>,
     ) {
-        if let BrushRef::Solid(color) = brush {
-            if color.components[..3]
-                .iter()
-                .any(|v| !(0.0..=1.0).contains(v))
-            {
-                let mut linear = color.convert::<peniko::color::LinearSrgb>().components;
-                linear[3] *= alpha;
-                self.composite_draws.push(CompositeDraw {
-                    index: self.encoding.draw_tags.len(),
-                    identity: next_composite_id(),
-                    transform,
-                    bounds: bounds(),
-                    paint: CompositePaint::Solid(linear),
-                });
-            }
-        }
+        // Extended solids encode as DrawTag::COLOR_F32 in the scene stream. Host-side
+        // CompositePaint::Solid is no longer recorded for fills and strokes.
+        let _ = brush;
     }
 
-    /// Records a fallback image and its external texture slot together.
+    /// Records an image draw whose pixels are supplied by a host texture override.
+    ///
+    /// PreferHdr binds FP16 viewport textures through [`crate::Renderer::override_image`].
+    /// The `id` argument is retained for ABI compatibility with the Alopex bridges.
     pub fn draw_external_image(&mut self, image: ImageBrushRef<'_>, transform: Affine, id: u64) {
-        let index = self.encoding.draw_tags.len();
-        let bounds = Rect::new(0., 0., image.image.width as f64, image.image.height as f64);
+        let _ = id;
         self.draw_image(image, transform);
-        if self.encoding.draw_tags.len() > index {
-            self.composite_draws.push(CompositeDraw {
-                index,
-                identity: next_composite_id(),
-                transform,
-                bounds: Some(bounds),
-                paint: CompositePaint::Texture(id),
-            });
-        }
     }
 
     /// Tally up the bump allocator estimate for the current state of the encoding,

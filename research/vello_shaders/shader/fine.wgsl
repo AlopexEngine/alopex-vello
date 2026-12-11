@@ -40,8 +40,14 @@ var<storage> info: array<u32>;
 @group(0) @binding(4)
 var<storage, read_write> blend_spill: array<u32>;
 
+#ifdef linear_hdr
+// Premultiplied linear sRGB; color channels are not clamped to [0, 1].
+@group(0) @binding(5)
+var output: texture_storage_2d<rgba16float, write>;
+#else
 @group(0) @binding(5)
 var output: texture_storage_2d<rgba8unorm, write>;
+#endif
 
 @group(0) @binding(6)
 var gradients: texture_2d<f32>;
@@ -49,10 +55,13 @@ var gradients: texture_2d<f32>;
 @group(0) @binding(7)
 var image_atlas: texture_2d<f32>;
 
+@group(0) @binding(8)
+var linear_image_atlas: texture_2d<f32>;
+
 // MSAA-only bindings and utilities
 #ifdef msaa
 
-const MASK_LUT_INDEX: u32 = 8;
+const MASK_LUT_INDEX: u32 = 9;
 
 #ifdef msaa8
 const MASK_WIDTH = 32u;
@@ -737,6 +746,70 @@ fn read_color(cmd_ix: u32) -> CmdColor {
     return CmdColor(rgba_color);
 }
 
+fn read_color_f32(cmd_ix: u32) -> vec4<f32> {
+    return bitcast<vec4<f32>>(vec4(ptcl[cmd_ix + 1u], ptcl[cmd_ix + 2u], ptcl[cmd_ix + 3u], ptcl[cmd_ix + 4u]));
+}
+
+#ifdef linear_hdr
+fn srgb_to_linear(rgb: vec3f) -> vec3f {
+    let lo = rgb * (1.0 / 12.92);
+    let hi = pow((rgb + 0.055) * (1.0 / 1.055), vec3(2.4));
+    return select(hi, lo, rgb <= vec3(0.04045));
+}
+
+// Clip layers store linear FP16 premultiplied RGBA as two u32s per pixel.
+alias BlendPixel = vec2<u32>;
+
+fn pack_blend(rgba: vec4f) -> BlendPixel {
+    return vec2(pack2x16float(rgba.rg), pack2x16float(rgba.ba));
+}
+
+fn unpack_blend(packed: BlendPixel) -> vec4f {
+    return vec4(unpack2x16float(packed.x), unpack2x16float(packed.y));
+}
+
+fn store_blend_spill(ix: u32, packed: BlendPixel) {
+    blend_spill[2u * ix] = packed.x;
+    blend_spill[2u * ix + 1u] = packed.y;
+}
+
+fn load_blend_spill(ix: u32) -> BlendPixel {
+    return vec2(blend_spill[2u * ix], blend_spill[2u * ix + 1u]);
+}
+#else
+alias BlendPixel = u32;
+
+fn pack_blend(rgba: vec4f) -> BlendPixel {
+    return pack4x8unorm(rgba);
+}
+
+fn unpack_blend(packed: BlendPixel) -> vec4f {
+    return unpack4x8unorm(packed);
+}
+
+fn store_blend_spill(ix: u32, packed: BlendPixel) {
+    blend_spill[ix] = packed;
+}
+
+fn load_blend_spill(ix: u32) -> BlendPixel {
+    return blend_spill[ix];
+}
+#endif
+
+// Converts a premultiplied, sRGB-encoded paint color to the blend space of this permutation.
+fn paint_to_blend_space(rgba: vec4f) -> vec4f {
+#ifdef linear_hdr
+    let a_inv = 1.0 / max(rgba.a, 1e-6);
+    return vec4(srgb_to_linear(rgba.rgb * a_inv) * rgba.a, rgba.a);
+#else
+    return rgba;
+#endif
+}
+
+fn unpack_paint_color(rgba: u32) -> vec4f {
+    return paint_to_blend_space(unpack4x8unorm(rgba));
+}
+
 fn read_blur_rect(cmd_ix: u32) -> CmdBlurRect {
     let info_offset = ptcl[cmd_ix + 1u];
     let rgba_color = ptcl[cmd_ix + 2u];
@@ -819,7 +892,8 @@ fn read_image(cmd_ix: u32) -> CmdImage {
     let width_height = info[info_offset + 7u];
     let sample_alpha = info[info_offset + 8u];
     let alpha = f32(sample_alpha & 0xFFu) / 255.0;
-    let format = sample_alpha >> 15u;
+    let linear = ((sample_alpha >> 16u) & 1u) != 0u;
+    let format = select((sample_alpha >> 15u) & 1u, 0u, linear);
     let alpha_type = (sample_alpha >> 14u) & 0x1u;
     let quality = (sample_alpha >> 12u) & 0x3u;
     let x_extend = (sample_alpha >> 10u) & 0x3u;
@@ -829,7 +903,7 @@ fn read_image(cmd_ix: u32) -> CmdImage {
     let y = f32(xy & 0xffffu);
     let width = f32(width_height >> 16u);
     let height = f32(width_height & 0xffffu);
-    return CmdImage(matrx, xlat, vec2(x, y), vec2(width, height), format, x_extend, y_extend, quality, alpha, alpha_type);
+    return CmdImage(matrx, xlat, vec2(x, y), vec2(width, height), format, x_extend, y_extend, quality, alpha, alpha_type, linear);
 }
 
 fn read_end_clip(cmd_ix: u32) -> CmdEndClip {
@@ -853,18 +927,43 @@ fn pixel_format(pixel: vec4f, format: u32) -> vec4f {
     }
 }
 
-const ALPHA: u32 = 0u;
 const PREMULTIPLIED_ALPHA: u32 = 1u;
-// Premultiplies alpha if not already
-fn maybe_premul_alpha(pixel: vec4f, alpha_type: u32) -> vec4f {
-    switch alpha_type {
-        case PREMULTIPLIED_ALPHA: {
-            return pixel;
-        }
-        case ALPHA, default: {
-            return premul_alpha(pixel);
-        }
+
+fn linear_to_srgb(rgb: vec3f) -> vec3f {
+    let v = abs(rgb);
+    let encoded = select(1.055 * pow(v, vec3f(1.0 / 2.4)) - 0.055, 12.92 * v, v <= vec3f(0.0031308));
+    return sign(rgb) * encoded;
+}
+
+fn linear_premul_to_srgb(rgba: vec4f, limit_peak: bool) -> vec4f {
+    var rgb = rgba.rgb / max(rgba.a, 1e-6);
+    if limit_peak {
+        rgb /= max(1.0, max(rgb.r, max(rgb.g, rgb.b)));
     }
+    return vec4f(linear_to_srgb(rgb) * rgba.a, rgba.a);
+}
+
+fn load_image_pixel(coords: vec2i, alpha_type: u32, linear: bool) -> vec4f {
+    if linear {
+        return textureLoad(linear_image_atlas, coords, 0);
+    }
+    var sample = textureLoad(image_atlas, coords, 0);
+    if alpha_type == PREMULTIPLIED_ALPHA {
+        return paint_to_blend_space(sample);
+    }
+#ifdef linear_hdr
+    sample = vec4f(srgb_to_linear(sample.rgb), sample.a);
+#endif
+    return premul_alpha(sample);
+}
+
+fn image_to_blend_space(rgba: vec4f, linear: bool) -> vec4f {
+#ifndef linear_hdr
+    if linear {
+        return linear_premul_to_srgb(rgba, true);
+    }
+#endif
+    return rgba;
 }
 
 const EXTEND_PAD: u32 = 0u;
@@ -951,13 +1050,13 @@ fn single_weight(t: f32, a: f32, b: f32, c: f32, d: f32) -> f32 {
 // location we are looking at.
 //
 // This is adapted from the sparse-strips shader for the main Vello image path:
-// - the atlas is a single `texture_2d`, not a texture array
 // - each tap is premultiplied before filtering, matching the existing bilinear path
 fn bicubic_sample(
     coords: vec2<f32>,
     atlas_offset: vec2<f32>,
     atlas_max: vec2<f32>,
     alpha_type: u32,
+    linear: bool,
 ) -> vec4<f32> {
     let frac_coords = fract(coords + vec2(0.5));
     // Get cubic weights for x and y directions
@@ -965,25 +1064,25 @@ fn bicubic_sample(
     let cy = cubic_weights(frac_coords.y);
 
     // Sample 4x4 grid around coords
-    let s00 = maybe_premul_alpha(textureLoad(image_atlas, vec2<i32>(clamp(coords + vec2(-1.5, -1.5), atlas_offset, atlas_max)), 0), alpha_type);
-    let s10 = maybe_premul_alpha(textureLoad(image_atlas, vec2<i32>(clamp(coords + vec2(-0.5, -1.5), atlas_offset, atlas_max)), 0), alpha_type);
-    let s20 = maybe_premul_alpha(textureLoad(image_atlas, vec2<i32>(clamp(coords + vec2(0.5, -1.5), atlas_offset, atlas_max)), 0), alpha_type);
-    let s30 = maybe_premul_alpha(textureLoad(image_atlas, vec2<i32>(clamp(coords + vec2(1.5, -1.5), atlas_offset, atlas_max)), 0), alpha_type);
+    let s00 = load_image_pixel(vec2<i32>(clamp(coords + vec2(-1.5, -1.5), atlas_offset, atlas_max)), alpha_type, linear);
+    let s10 = load_image_pixel(vec2<i32>(clamp(coords + vec2(-0.5, -1.5), atlas_offset, atlas_max)), alpha_type, linear);
+    let s20 = load_image_pixel(vec2<i32>(clamp(coords + vec2(0.5, -1.5), atlas_offset, atlas_max)), alpha_type, linear);
+    let s30 = load_image_pixel(vec2<i32>(clamp(coords + vec2(1.5, -1.5), atlas_offset, atlas_max)), alpha_type, linear);
 
-    let s01 = maybe_premul_alpha(textureLoad(image_atlas, vec2<i32>(clamp(coords + vec2(-1.5, -0.5), atlas_offset, atlas_max)), 0), alpha_type);
-    let s11 = maybe_premul_alpha(textureLoad(image_atlas, vec2<i32>(clamp(coords + vec2(-0.5, -0.5), atlas_offset, atlas_max)), 0), alpha_type);
-    let s21 = maybe_premul_alpha(textureLoad(image_atlas, vec2<i32>(clamp(coords + vec2(0.5, -0.5), atlas_offset, atlas_max)), 0), alpha_type);
-    let s31 = maybe_premul_alpha(textureLoad(image_atlas, vec2<i32>(clamp(coords + vec2(1.5, -0.5), atlas_offset, atlas_max)), 0), alpha_type);
+    let s01 = load_image_pixel(vec2<i32>(clamp(coords + vec2(-1.5, -0.5), atlas_offset, atlas_max)), alpha_type, linear);
+    let s11 = load_image_pixel(vec2<i32>(clamp(coords + vec2(-0.5, -0.5), atlas_offset, atlas_max)), alpha_type, linear);
+    let s21 = load_image_pixel(vec2<i32>(clamp(coords + vec2(0.5, -0.5), atlas_offset, atlas_max)), alpha_type, linear);
+    let s31 = load_image_pixel(vec2<i32>(clamp(coords + vec2(1.5, -0.5), atlas_offset, atlas_max)), alpha_type, linear);
 
-    let s02 = maybe_premul_alpha(textureLoad(image_atlas, vec2<i32>(clamp(coords + vec2(-1.5, 0.5), atlas_offset, atlas_max)), 0), alpha_type);
-    let s12 = maybe_premul_alpha(textureLoad(image_atlas, vec2<i32>(clamp(coords + vec2(-0.5, 0.5), atlas_offset, atlas_max)), 0), alpha_type);
-    let s22 = maybe_premul_alpha(textureLoad(image_atlas, vec2<i32>(clamp(coords + vec2(0.5, 0.5), atlas_offset, atlas_max)), 0), alpha_type);
-    let s32 = maybe_premul_alpha(textureLoad(image_atlas, vec2<i32>(clamp(coords + vec2(1.5, 0.5), atlas_offset, atlas_max)), 0), alpha_type);
+    let s02 = load_image_pixel(vec2<i32>(clamp(coords + vec2(-1.5, 0.5), atlas_offset, atlas_max)), alpha_type, linear);
+    let s12 = load_image_pixel(vec2<i32>(clamp(coords + vec2(-0.5, 0.5), atlas_offset, atlas_max)), alpha_type, linear);
+    let s22 = load_image_pixel(vec2<i32>(clamp(coords + vec2(0.5, 0.5), atlas_offset, atlas_max)), alpha_type, linear);
+    let s32 = load_image_pixel(vec2<i32>(clamp(coords + vec2(1.5, 0.5), atlas_offset, atlas_max)), alpha_type, linear);
 
-    let s03 = maybe_premul_alpha(textureLoad(image_atlas, vec2<i32>(clamp(coords + vec2(-1.5, 1.5), atlas_offset, atlas_max)), 0), alpha_type);
-    let s13 = maybe_premul_alpha(textureLoad(image_atlas, vec2<i32>(clamp(coords + vec2(-0.5, 1.5), atlas_offset, atlas_max)), 0), alpha_type);
-    let s23 = maybe_premul_alpha(textureLoad(image_atlas, vec2<i32>(clamp(coords + vec2(0.5, 1.5), atlas_offset, atlas_max)), 0), alpha_type);
-    let s33 = maybe_premul_alpha(textureLoad(image_atlas, vec2<i32>(clamp(coords + vec2(1.5, 1.5), atlas_offset, atlas_max)), 0), alpha_type);
+    let s03 = load_image_pixel(vec2<i32>(clamp(coords + vec2(-1.5, 1.5), atlas_offset, atlas_max)), alpha_type, linear);
+    let s13 = load_image_pixel(vec2<i32>(clamp(coords + vec2(-0.5, 1.5), atlas_offset, atlas_max)), alpha_type, linear);
+    let s23 = load_image_pixel(vec2<i32>(clamp(coords + vec2(0.5, 1.5), atlas_offset, atlas_max)), alpha_type, linear);
+    let s33 = load_image_pixel(vec2<i32>(clamp(coords + vec2(1.5, 1.5), atlas_offset, atlas_max)), alpha_type, linear);
 
     // Interpolate in x direction for each row
     let row0 = cx.x * s00 + cx.y * s10 + cx.z * s20 + cx.w * s30;
@@ -995,7 +1094,10 @@ fn bicubic_sample(
 
     // Clamp alpha first, then clamp premultiplied color channels against it.
     let a = clamp(result.a, 0.0, 1.0);
-    return vec4<f32>(clamp(result.rgb, vec3(0.0), vec3(a)), a);
+    if linear {
+        return vec4f(result.rgb, a);
+    }
+    return vec4f(clamp(result.rgb, vec3(0.0), vec3(a)), a);
 }
 
 const PIXELS_PER_THREAD = 4u;
@@ -1082,11 +1184,15 @@ fn main(
     let xy = vec2(f32(global_id.x * PIXELS_PER_THREAD), f32(global_id.y));
     let local_xy = vec2(f32(local_id.x * PIXELS_PER_THREAD), f32(local_id.y));
     var rgba: array<vec4<f32>, PIXELS_PER_THREAD>;
-    let base_color = unpack4x8unorm(config.base_color);
+#ifdef linear_hdr
+    let base_color = vec4f(config.base_r_linear, config.base_g_linear, config.base_b_linear, config.base_a_linear);
+#else
+    let base_color = unpack_paint_color(config.base_color);
+#endif
     for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
         rgba[i] = base_color;
     }
-    var blend_stack: array<array<u32, PIXELS_PER_THREAD>, BLEND_STACK_SPLIT>;
+    var blend_stack: array<array<BlendPixel, PIXELS_PER_THREAD>, BLEND_STACK_SPLIT>;
     var clip_depth = 0u;
     var area: array<f32, PIXELS_PER_THREAD>;
     var cmd_ix = tile_ix * PTCL_INITIAL_ALLOC;
@@ -1116,17 +1222,29 @@ fn main(
             }
             case CMD_COLOR: {
                 let color = read_color(cmd_ix);
-                let fg = unpack4x8unorm(color.rgba_color);
+                let fg = unpack_paint_color(color.rgba_color);
                 for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
                     let fg_i = fg * area[i];
                     rgba[i] = rgba[i] * (1.0 - fg_i.a) + fg_i;
                 }
                 cmd_ix += 2u;
             }
+            case CMD_COLOR_F32: {
+#ifdef linear_hdr
+                let fg = read_color_f32(cmd_ix);
+#else
+                let fg = unpack4x8unorm(pack4x8unorm(linear_premul_to_srgb(read_color_f32(cmd_ix), false)));
+#endif
+                for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
+                    let fg_i = fg * area[i];
+                    rgba[i] = rgba[i] * (1.0 - fg_i.a) + fg_i;
+                }
+                cmd_ix += 5u;
+            }
             case CMD_BEGIN_CLIP: {
                 if clip_depth < BLEND_STACK_SPLIT {
                     for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
-                        blend_stack[clip_depth][i] = pack4x8unorm(rgba[i]);
+                        blend_stack[clip_depth][i] = pack_blend(rgba[i]);
                         rgba[i] = vec4(0.0);
                     }
                 } else {
@@ -1134,7 +1252,7 @@ fn main(
                     let local_tile_ix = local_id.x * PIXELS_PER_THREAD + local_id.y * TILE_WIDTH;
                     let local_blend_start = blend_offset + blend_in_scratch * TILE_WIDTH * TILE_HEIGHT + local_tile_ix;
                     for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
-                        blend_spill[local_blend_start + i] = pack4x8unorm(rgba[i]);
+                        store_blend_spill(local_blend_start + i, pack_blend(rgba[i]));
                         rgba[i] = vec4(0.0);
                     }
                 }
@@ -1145,16 +1263,16 @@ fn main(
                 let end_clip = read_end_clip(cmd_ix);
                 clip_depth -= 1u;
                 for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
-                    var bg_rgba: u32;
+                    var bg_rgba: BlendPixel;
                     if clip_depth < BLEND_STACK_SPLIT {
                         bg_rgba = blend_stack[clip_depth][i];
                     } else {
                         let blend_in_scratch = clip_depth - BLEND_STACK_SPLIT;
                         let local_tile_ix = local_id.x * PIXELS_PER_THREAD + local_id.y * TILE_WIDTH;
                         let local_blend_start = blend_offset + blend_in_scratch * TILE_WIDTH * TILE_HEIGHT + local_tile_ix;
-                        bg_rgba = blend_spill[local_blend_start + i];
+                        bg_rgba = load_blend_spill(local_blend_start + i);
                     }
-                    let bg = unpack4x8unorm(bg_rgba);
+                    let bg = unpack_blend(bg_rgba);
                     let fg = rgba[i] * area[i] * end_clip.alpha;
                     if end_clip.blend == LUMINANCE_MASK_LAYER {
                         // TODO: Does this case apply more generally?
@@ -1202,7 +1320,7 @@ fn main(
 
                 let scale = 0.5 * erf7(inv_std_dev * 0.5 * (max(width, height) - 0.5 * blur.radius));
 
-                let blur_rgba = unpack4x8unorm(blur.rgba_color);
+                let blur_rgba = unpack_paint_color(blur.rgba_color);
 
                 for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
                     // Transform fragment location to local 'uv' space of the rounded rectangle.
@@ -1237,7 +1355,7 @@ fn main(
                 for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
                     let my_d = d + lin.line_x * f32(i);
                     let x = i32(round(extend_mode_normalized(my_d, lin.extend_mode) * f32(GRADIENT_WIDTH - 1)));
-                    let fg_rgba = textureLoad(gradients, vec2(x, i32(lin.index)), 0);
+                    let fg_rgba = paint_to_blend_space(textureLoad(gradients, vec2(x, i32(lin.index)), 0));
                     let fg_i = fg_rgba * area[i];
                     rgba[i] = rgba[i] * (1.0 - fg_i.a) + fg_i;
                 }
@@ -1281,7 +1399,7 @@ fn main(
                         t = extend_mode_normalized(focal_x + t_sign * t, rad.extend_mode);
                         t = select(t, 1.0 - t, is_swapped);
                         let x = i32(round(t * f32(GRADIENT_WIDTH - 1)));
-                        let fg_rgba = textureLoad(gradients, vec2(x, i32(rad.index)), 0);
+                        let fg_rgba = paint_to_blend_space(textureLoad(gradients, vec2(x, i32(rad.index)), 0));
                         let fg_i = fg_rgba * area[i];
                         rgba[i] = rgba[i] * (1.0 - fg_i.a) + fg_i;
                     }
@@ -1315,7 +1433,7 @@ fn main(
                     phi = (phi - sweep.t0) * scale;
                     let t = extend_mode_normalized(phi, sweep.extend_mode);
                     let ramp_x = i32(round(t * f32(GRADIENT_WIDTH - 1)));
-                    let fg_rgba = textureLoad(gradients, vec2(ramp_x, i32(sweep.index)), 0);
+                    let fg_rgba = paint_to_blend_space(textureLoad(gradients, vec2(ramp_x, i32(sweep.index)), 0));
                     let fg_i = fg_rgba * area[i];
                     rgba[i] = rgba[i] * (1.0 - fg_i.a) + fg_i;
                 }
@@ -1338,8 +1456,8 @@ fn main(
                                 // TODO: If the image couldn't be added to the atlas (i.e. was too big), this isn't robust
                                 let atlas_uv_clamped = clamp(atlas_uv, image.atlas_offset, atlas_max);
                                 // Nearest neighbor sampling
-                                let fg_rgba = maybe_premul_alpha(textureLoad(image_atlas, vec2<i32>(atlas_uv_clamped), 0), image.alpha_type);
-                                let fg_i = pixel_format(fg_rgba * area[i] * image.alpha, image.format);
+                                let fg_rgba = load_image_pixel(vec2<i32>(atlas_uv_clamped), image.alpha_type, image.linear);
+                                let fg_i = pixel_format(image_to_blend_space(fg_rgba, image.linear) * area[i] * image.alpha, image.format);
                                 rgba[i] = rgba[i] * (1.0 - fg_i.a) + fg_i;
                             }
                         }
@@ -1360,13 +1478,13 @@ fn main(
                                 // atlas_offset are integers
                                 let uv_quad = vec4(floor(atlas_uv_clamped), ceil(atlas_uv_clamped));
                                 let uv_frac = fract(atlas_uv);
-                                let a = maybe_premul_alpha(textureLoad(image_atlas, vec2<i32>(uv_quad.xy), 0), image.alpha_type);
-                                let b = maybe_premul_alpha(textureLoad(image_atlas, vec2<i32>(uv_quad.xw), 0), image.alpha_type);
-                                let c = maybe_premul_alpha(textureLoad(image_atlas, vec2<i32>(uv_quad.zy), 0), image.alpha_type);
-                                let d = maybe_premul_alpha(textureLoad(image_atlas, vec2<i32>(uv_quad.zw), 0), image.alpha_type);
+                                let a = load_image_pixel(vec2<i32>(uv_quad.xy), image.alpha_type, image.linear);
+                                let b = load_image_pixel(vec2<i32>(uv_quad.xw), image.alpha_type, image.linear);
+                                let c = load_image_pixel(vec2<i32>(uv_quad.zy), image.alpha_type, image.linear);
+                                let d = load_image_pixel(vec2<i32>(uv_quad.zw), image.alpha_type, image.linear);
                                 // Bilinear sampling
                                 let fg_rgba = mix(mix(a, b, uv_frac.y), mix(c, d, uv_frac.y), uv_frac.x);
-                                let fg_i = pixel_format(fg_rgba * area[i] * image.alpha, image.format);
+                                let fg_i = pixel_format(image_to_blend_space(fg_rgba, image.linear) * area[i] * image.alpha, image.format);
                                 rgba[i] = rgba[i] * (1.0 - fg_i.a) + fg_i;
                             }
                         }
@@ -1380,8 +1498,8 @@ fn main(
                                 atlas_uv.x = extend_mode(atlas_uv.x, image.x_extend_mode, image.extents.x);
                                 atlas_uv.y = extend_mode(atlas_uv.y, image.y_extend_mode, image.extents.y);
                                 atlas_uv = atlas_uv + image.atlas_offset;
-                                let fg_rgba = bicubic_sample(atlas_uv, image.atlas_offset, atlas_max, image.alpha_type);
-                                let fg_i = pixel_format(fg_rgba * area[i] * image.alpha, image.format);
+                                let fg_rgba = bicubic_sample(atlas_uv, image.atlas_offset, atlas_max, image.alpha_type, image.linear);
+                                let fg_i = pixel_format(image_to_blend_space(fg_rgba, image.linear) * area[i] * image.alpha, image.format);
                                 rgba[i] = rgba[i] * (1.0 - fg_i.a) + fg_i;
                             }
                         }
@@ -1397,11 +1515,14 @@ fn main(
         let coords = xy_uint + vec2(i, 0u);
         if coords.x < config.target_width && coords.y < config.target_height {
             let fg = rgba[i];
-            // let fg = base_color * (1.0 - foreground.a) + foreground;
+#ifdef linear_hdr
+            textureStore(output, vec2i(coords), fg);
+#else
             // Max with a small epsilon to avoid NaNs
             let a_inv = 1.0 / max(fg.a, 1e-6);
             let rgba_sep = vec4(fg.rgb * a_inv, fg.a);
             textureStore(output, vec2<i32>(coords), rgba_sep);
+#endif
         }
     } 
 }

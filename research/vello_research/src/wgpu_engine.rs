@@ -41,6 +41,7 @@ pub(crate) struct WgpuEngine {
     /// The `Texture` should have the same size as the `Image`.
     pub(crate) image_overrides: HashMap<u64, wgpu::TexelCopyTextureInfoBase<Texture>>,
     pipeline_cache: Option<PipelineCache>,
+    linear_atlas_blitter: Option<wgpu::RenderPipeline>,
 }
 
 enum PipelineState {
@@ -478,12 +479,42 @@ impl WgpuEngine {
                         .insert_image(image_proxy.id, texture, texture_view);
                 }
                 Command::WriteImage(proxy, [x, y], image) => {
-                    let (texture, _) = self.bind_map.get_or_create_image(*proxy, device);
+                    let (texture, view) = self.bind_map.get_or_create_image(*proxy, device);
                     let format = proxy.format.to_wgpu();
                     let block_size = format
                         .block_copy_size(None)
                         .expect("ImageFormat must have a valid block size");
                     if let Some(overrider) = self.image_overrides.get(&image.data.id()) {
+                        let source = &overrider.texture;
+                        if source.format().remove_srgb_suffix() != format {
+                            return Err(Error::InvalidImageOverride);
+                        }
+                        if !source.usage().contains(TextureUsages::COPY_SRC) {
+                            if format != wgpu::TextureFormat::Rgba16Float
+                                || !source.usage().contains(TextureUsages::TEXTURE_BINDING)
+                                || overrider.mip_level != 0
+                                || overrider.origin != wgpu::Origin3d::ZERO
+                                || source.width() != image.width
+                                || source.height() != image.height
+                                || source.dimension() != wgpu::TextureDimension::D2
+                                || source.depth_or_array_layers() != 1
+                                || source.sample_count() != 1
+                            {
+                                return Err(Error::InvalidImageOverride);
+                            }
+                            let pipeline = self
+                                .linear_atlas_blitter
+                                .get_or_insert_with(|| create_linear_atlas_blitter(device));
+                            blit_linear_atlas(
+                                device,
+                                &mut encoder,
+                                pipeline,
+                                source,
+                                view,
+                                [*x, *y, image.width, image.height],
+                            );
+                            continue;
+                        }
                         encoder.copy_texture_to_texture(
                             wgpu::TexelCopyTextureInfo {
                                 texture: &overrider.texture,
@@ -948,7 +979,7 @@ impl BindMap {
                     mip_level_count: 1,
                     sample_count: 1,
                     dimension: wgpu::TextureDimension::D2,
-                    usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+                    usage: atlas_usage(format),
                     format,
                     view_formats: &[],
                 });
@@ -1137,7 +1168,7 @@ impl<'a> TransientBindMap<'a> {
                             mip_level_count: 1,
                             sample_count: 1,
                             dimension: wgpu::TextureDimension::D2,
-                            usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+                            usage: atlas_usage(format),
                             format,
                             view_formats: &[],
                         });
@@ -1244,4 +1275,82 @@ impl<'a> TransientBindMap<'a> {
             })
             .collect()
     }
+}
+
+fn atlas_usage(format: wgpu::TextureFormat) -> TextureUsages {
+    let usages = TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST;
+    if format == wgpu::TextureFormat::Rgba16Float {
+        usages | TextureUsages::RENDER_ATTACHMENT
+    } else {
+        usages
+    }
+}
+
+fn create_linear_atlas_blitter(device: &Device) -> wgpu::RenderPipeline {
+    let shader = device.create_shader_module(wgpu::include_wgsl!("atlas_blit.wgsl"));
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("vello.linear_atlas_blit"),
+        layout: None,
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vertex"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fragment"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: wgpu::TextureFormat::Rgba16Float,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        primitive: Default::default(),
+        multisample: Default::default(),
+        depth_stencil: None,
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+fn blit_linear_atlas(
+    device: &Device,
+    encoder: &mut CommandEncoder,
+    pipeline: &wgpu::RenderPipeline,
+    source: &Texture,
+    target: &TextureView,
+    [x, y, w, h]: [u32; 4],
+) {
+    let source = source.create_view(&wgpu::TextureViewDescriptor {
+        mip_level_count: Some(1),
+        ..Default::default()
+    });
+    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("vello.linear_atlas_blit"),
+        layout: &pipeline.get_bind_group_layout(0),
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::TextureView(&source),
+        }],
+    });
+    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("vello.linear_atlas_blit"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: target,
+            resolve_target: None,
+            depth_slice: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Load,
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        ..Default::default()
+    });
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, &group, &[]);
+    pass.set_viewport(x as f32, y as f32, w as f32, h as f32, 0.0, 1.0);
+    pass.set_scissor_rect(x, y, w, h);
+    pass.draw(0..3, 0..1);
 }

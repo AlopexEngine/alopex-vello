@@ -151,6 +151,8 @@ pub struct ConfigUniform {
     pub blend_size: u32,
     /// Size of per-tile command list buffer allocation (in `u32`s).
     pub ptcl_size: u32,
+    /// Linear premultiplied background used for FP16 output.
+    pub base_color_linear: [f32; 4],
 }
 
 /// CPU side setup and configuration.
@@ -181,6 +183,10 @@ impl RenderConfig {
                 target_width: width,
                 target_height: height,
                 base_color: base_color.premultiply().to_rgba8().to_u32(),
+                base_color_linear: base_color
+                    .convert::<peniko::color::LinearSrgb>()
+                    .premultiply()
+                    .components,
                 lines_size: buffer_sizes.lines.len(),
                 binning_size: buffer_sizes.bin_data.len() - layout.bin_data_start,
                 tiles_size: buffer_sizes.tiles.len(),

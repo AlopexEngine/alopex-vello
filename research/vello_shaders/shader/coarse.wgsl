@@ -116,6 +116,16 @@ fn write_color(color: CmdColor) {
     cmd_offset += 2u;
 }
 
+fn write_color_f32(dd: u32) {
+    alloc_cmd(5u);
+    ptcl[cmd_offset] = CMD_COLOR_F32;
+    ptcl[cmd_offset + 1u] = scene[dd];
+    ptcl[cmd_offset + 2u] = scene[dd + 1u];
+    ptcl[cmd_offset + 3u] = scene[dd + 2u];
+    ptcl[cmd_offset + 4u] = scene[dd + 3u];
+    cmd_offset += 5u;
+}
+
 fn write_grad(ty: u32, index: u32, info_offset: u32) {
     alloc_cmd(3u);
     ptcl[cmd_offset] = ty;
@@ -382,6 +392,10 @@ fn main(
                         write_path(tile, tile_ix, draw_flags);
                         let rgba_color = scene[dd];
                         write_color(CmdColor(rgba_color));
+                    }
+                    case DRAWTAG_FILL_COLOR_F32: {
+                        write_path(tile, tile_ix, draw_flags);
+                        write_color_f32(dd);
                     }
                     case DRAWTAG_BLURRED_ROUNDED_RECT: {
                         write_path(tile, tile_ix, draw_flags);

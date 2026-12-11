@@ -39,6 +39,9 @@ pub struct FullShaders {
     pub fine_area: Option<ShaderId>,
     pub fine_msaa8: Option<ShaderId>,
     pub fine_msaa16: Option<ShaderId>,
+    pub fine_area_hdr: Option<ShaderId>,
+    pub fine_msaa8_hdr: Option<ShaderId>,
+    pub fine_msaa16_hdr: Option<ShaderId>,
     // 2-level dispatch works for CPU pathtag scan even for large
     // inputs, 3-level is not yet implemented.
     pub pathtag_is_cpu: bool,
@@ -204,18 +207,7 @@ pub(crate) fn full_shaders(
             Buffer,
         ]
     );
-    let fine_resources = [
-        Uniform,
-        BufReadOnly,
-        BufReadOnly,
-        BufReadOnly,
-        Buffer,
-        Image(ImageFormat::Rgba8),
-        ImageRead(ImageFormat::Rgba8),
-        ImageRead(ImageFormat::Rgba8),
-        // Mask LUT buffer, used only when MSAA is enabled.
-        BufReadOnly,
-    ];
+    let fine_resources = fine_bindings(ImageFormat::Rgba8);
 
     let aa_support = &options.antialiasing_support;
     let fine_area = if aa_support.area {
@@ -246,7 +238,7 @@ pub(crate) fn full_shaders(
         None
     };
 
-    Ok(FullShaders {
+    let mut result = FullShaders {
         pathtag_reduce,
         pathtag_reduce2,
         pathtag_scan,
@@ -269,6 +261,104 @@ pub(crate) fn full_shaders(
         fine_area,
         fine_msaa8,
         fine_msaa16,
+        fine_area_hdr: None,
+        fine_msaa8_hdr: None,
+        fine_msaa16_hdr: None,
         pathtag_is_cpu: options.use_cpu,
-    })
+    };
+    if options.support_linear_hdr {
+        for aa in [
+            crate::AaConfig::Area,
+            crate::AaConfig::Msaa8,
+            crate::AaConfig::Msaa16,
+        ] {
+            result.enable_linear_hdr(device, engine, aa)?;
+        }
+    }
+    Ok(result)
+}
+
+#[cfg(feature = "wgpu")]
+fn fine_bindings(output: ImageFormat) -> [BindType; 10] {
+    use BindType::*;
+    [
+        Uniform,
+        BufReadOnly,
+        BufReadOnly,
+        BufReadOnly,
+        Buffer,
+        Image(output),
+        ImageRead(ImageFormat::Rgba8),
+        ImageRead(ImageFormat::Rgba8),
+        ImageRead(ImageFormat::Rgba16Float),
+        // MSAA mask LUT.
+        BufReadOnly,
+    ]
+}
+
+#[cfg(feature = "wgpu")]
+impl FullShaders {
+    pub fn supports_linear_hdr(&self, aa: crate::AaConfig) -> bool {
+        match aa {
+            crate::AaConfig::Area => self.fine_area_hdr,
+            crate::AaConfig::Msaa8 => self.fine_msaa8_hdr,
+            crate::AaConfig::Msaa16 => self.fine_msaa16_hdr,
+        }
+        .is_some()
+    }
+
+    pub(crate) fn enable_linear_hdr(
+        &mut self,
+        device: &Device,
+        engine: &mut WgpuEngine,
+        aa: crate::AaConfig,
+    ) -> Result<(), Error> {
+        use crate::{AaConfig, wgpu_engine::CpuShaderType};
+        let (slot, enabled, name) = match aa {
+            AaConfig::Area => (
+                &mut self.fine_area_hdr,
+                self.fine_area.is_some(),
+                "fine_area_hdr",
+            ),
+            AaConfig::Msaa8 => (
+                &mut self.fine_msaa8_hdr,
+                self.fine_msaa8.is_some(),
+                "fine_msaa8_hdr",
+            ),
+            AaConfig::Msaa16 => (
+                &mut self.fine_msaa16_hdr,
+                self.fine_msaa16.is_some(),
+                "fine_msaa16_hdr",
+            ),
+        };
+        if slot.is_some() || !enabled {
+            return Ok(());
+        }
+        #[cfg(feature = "hot_reload")]
+        let source = vello_shaders::compile::ShaderInfo::from_default()?
+            .remove(name)
+            .expect(name)
+            .source
+            .into();
+        #[cfg(not(feature = "hot_reload"))]
+        let source = match aa {
+            AaConfig::Area => vello_shaders::SHADERS.fine_area_hdr.wgsl.code,
+            AaConfig::Msaa8 => vello_shaders::SHADERS.fine_msaa8_hdr.wgsl.code,
+            AaConfig::Msaa16 => vello_shaders::SHADERS.fine_msaa16_hdr.wgsl.code,
+        };
+        let bindings = fine_bindings(ImageFormat::Rgba16Float);
+        let count = if matches!(aa, AaConfig::Area) {
+            bindings.len() - 1
+        } else {
+            bindings.len()
+        };
+        *slot = Some(engine.add_compute_shader(
+            device,
+            name,
+            source,
+            &bindings[..count],
+            CpuShaderType::Missing,
+        ));
+        Ok(())
+    }
 }

@@ -236,6 +236,7 @@ impl ApplicationHandler<UserEvent> for VelloApp {
                         antialiasing_support: AA_CONFIGS.iter().copied().collect(),
                         num_init_threads: NonZeroUsize::new(self.num_init_threads),
                         pipeline_cache: cache.as_ref().map(|(cache, _, _)| cache.clone()),
+                        support_linear_hdr: false,
                     },
                 )
                 .map_err(|e| {
@@ -781,6 +782,7 @@ fn run(
                 // anyway
                 num_init_threads: NonZeroUsize::new(1),
                 pipeline_cache: cache.as_ref().map(|(cache, _)| cache.clone()),
+                support_linear_hdr: false,
             },
         )
         .map_err(|e| {

@@ -3,6 +3,7 @@
 
 use bytemuck::{Pod, Zeroable};
 use peniko::{Extend, ImageData, InterpolationAlphaSpace};
+use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -159,7 +160,8 @@ pub struct Resolver {
     glyph_cache: GlyphCache,
     glyphs: Vec<Arc<Encoding>>,
     ramp_cache: RampCache,
-    image_cache: ImageCache,
+    image_caches: [ImageCache; 2],
+    linear_images: HashSet<u64>,
     pending_images: Vec<PendingImage>,
     patches: Vec<ResolvedPatch>,
 }
@@ -175,7 +177,27 @@ impl Resolver {
     /// If `image` is already resident in the atlas and appears in a later resolve pass,
     /// that pass will include it in the returned image uploads.
     pub fn mark_image_dirty(&mut self, image: &ImageData) {
-        self.image_cache.mark_dirty(image);
+        let atlas = usize::from(self.linear_images.contains(&image.data.id()));
+        self.image_caches[atlas].mark_dirty(image);
+    }
+
+    /// Selects the atlas used when this image is next resolved.
+    pub fn set_image_is_linear(&mut self, image: &ImageData, linear: bool) {
+        let id = image.data.id();
+        let changed = if linear {
+            self.linear_images.insert(id)
+        } else {
+            self.linear_images.remove(&id)
+        };
+        if changed {
+            self.image_caches[usize::from(!linear)].remove(id);
+        }
+        self.mark_image_dirty(image);
+    }
+
+    /// Resets residency after the renderer discards its GPU image atlases.
+    pub fn reset_image_atlases(&mut self) {
+        self.image_caches = Default::default();
     }
 
     /// Resolves late bound resources and packs an encoding. Returns the packed
@@ -184,15 +206,17 @@ impl Resolver {
         &'a mut self,
         encoding: &Encoding,
         packed: &mut Vec<u8>,
-    ) -> (Layout, Ramps<'a>, Images<'a>) {
+    ) -> (Layout, Ramps<'a>, [Images<'a>; 2]) {
         let resources = &encoding.resources;
         if resources.patches.is_empty() {
             let layout = resolve_solid_paths_only(encoding, packed);
-            return (layout, Ramps::default(), Images::default());
+            return (layout, Ramps::default(), Default::default());
         }
         let patch_sizes = self.resolve_patches(encoding);
         self.resolve_pending_images();
-        self.image_cache.finish_resolve();
+        for cache in &mut self.image_caches {
+            cache.finish_resolve();
+        }
         let data = packed;
         data.clear();
         let mut layout = Layout {
@@ -298,10 +322,15 @@ impl Resolver {
                                 &encoding.draw_data[pos..*draw_data_offset],
                             ));
                         }
-                        if let Some((x, y)) = self.pending_images[*index].xy {
+                        let image = &self.pending_images[*index];
+                        if let Some((x, y)) = image.xy {
                             let xy = (x << 16) | y;
                             data.extend_from_slice(bytemuck::bytes_of(&xy));
-                            pos = *draw_data_offset + 1;
+                            let size = stream[*draw_data_offset + 1];
+                            let flags =
+                                stream[*draw_data_offset + 2] | ((image.atlas as u32) << 16);
+                            data.extend_from_slice(bytemuck::cast_slice(&[size, flags]));
+                            pos = *draw_data_offset + 3;
                         } else {
                             // If we get here, we failed to allocate a slot for this image in the atlas.
                             // In this case, let's zero out the dimensions so we don't attempt to render
@@ -395,14 +424,20 @@ impl Resolver {
         self.glyphs.clear();
         layout.n_draw_objects = layout.n_paths;
         assert_eq!(buffer_size, data.len());
-        (layout, self.ramp_cache.ramps(), self.image_cache.images())
+        (
+            layout,
+            self.ramp_cache.ramps(),
+            self.image_caches.each_ref().map(ImageCache::images),
+        )
     }
 
     fn resolve_patches(&mut self, encoding: &Encoding) -> StreamOffsets {
         self.ramp_cache.maintain();
         self.glyphs.clear();
         self.glyph_cache.maintain();
-        self.image_cache.begin_resolve();
+        for cache in &mut self.image_caches {
+            cache.begin_resolve();
+        }
         self.pending_images.clear();
         self.patches.clear();
         let mut sizes = StreamOffsets::default();
@@ -493,6 +528,7 @@ impl Resolver {
                 } => {
                     let index = self.pending_images.len();
                     self.pending_images.push(PendingImage {
+                        atlas: usize::from(self.linear_images.contains(&image.data.id())),
                         image: image.clone(),
                         xy: None,
                     });
@@ -507,34 +543,30 @@ impl Resolver {
     }
 
     fn resolve_pending_images(&mut self) {
-        'outer: loop {
-            self.image_cache.restart_resolve_pass();
-            // Loop over the images, attempting to allocate them all into the atlas.
-            for pending_image in &mut self.pending_images {
-                pending_image.xy = loop {
-                    if let Some(xy) = self.image_cache.get_or_insert(&pending_image.image) {
-                        break Some(xy);
-                    }
-                    if self.image_cache.can_fit_image(&pending_image.image)
-                        && self.image_cache.evict_stale_entries()
-                    {
-                        continue;
-                    }
-                    // We failed to allocate. Try to bump the atlas size.
-                    if self.image_cache.bump_size() {
-                        // We were able to increase the atlas size. Restart the outer loop.
-                        continue 'outer;
-                    } else {
-                        // If the atlas is already maximum size, there's nothing we can do. Set
-                        // the xy field to None so this image isn't rendered and then carry on--
-                        // other images might still fit.
+        for (atlas, cache) in self.image_caches.iter_mut().enumerate() {
+            'repack: loop {
+                cache.restart_resolve_pass();
+                for pending in self
+                    .pending_images
+                    .iter_mut()
+                    .filter(|image| image.atlas == atlas)
+                {
+                    pending.xy = loop {
+                        if let Some(xy) = cache.get_or_insert(&pending.image) {
+                            break Some(xy);
+                        }
+                        if cache.can_fit_image(&pending.image) && cache.evict_stale_entries() {
+                            continue;
+                        }
+                        if cache.bump_size() {
+                            continue 'repack;
+                        }
+                        // This image exceeds atlas capacity. Other images can still fit.
                         break None;
-                    }
-                };
+                    };
+                }
+                break;
             }
-            // If we made it here, we've either successfully allocated all images or we reached
-            // the maximum atlas size.
-            break;
         }
     }
 }
@@ -570,6 +602,7 @@ pub enum Patch {
 /// Image to be allocated in the atlas.
 #[derive(Clone, Debug)]
 struct PendingImage {
+    atlas: usize,
     image: ImageData,
     xy: Option<(u32, u32)>,
 }

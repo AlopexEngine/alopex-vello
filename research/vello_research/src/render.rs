@@ -5,19 +5,12 @@
 
 use crate::recording::{BufferProxy, ImageFormat, ImageProxy, Recording, ResourceProxy};
 use crate::shaders::FullShaders;
-use crate::{AaConfig, RenderParams};
+use crate::{AaConfig, RenderOutputFormat, RenderParams};
 
 #[cfg(feature = "wgpu")]
 use crate::Scene;
 
 use vello_encoding::{Encoding, Resolver, WorkgroupSize, make_mask_lut, make_mask_lut_16};
-
-#[derive(Clone, Copy, Debug)]
-enum AtlasProxyAction {
-    Created,
-    Reused,
-    Resized,
-}
 
 /// State for a render in progress.
 pub struct Render {
@@ -41,6 +34,7 @@ impl Drop for Render {
 /// Resources produced by pipeline, needed for fine rasterization.
 struct FineResources {
     aa_config: AaConfig,
+    output: RenderOutputFormat,
 
     config_buf: ResourceProxy,
     bump_buf: ResourceProxy,
@@ -49,7 +43,7 @@ struct FineResources {
     ptcl_buf: ResourceProxy,
     gradient_image: ResourceProxy,
     info_bin_data_buf: ResourceProxy,
-    image_atlas: ResourceProxy,
+    image_atlases: [ResourceProxy; 2],
     blend_spill_buf: ResourceProxy,
 
     out_image: ImageProxy,
@@ -85,7 +79,7 @@ pub(crate) fn render_full(
     scene: &Scene,
     resolver: &mut Resolver,
     shaders: &FullShaders,
-    image_atlas: &mut Option<ImageProxy>,
+    image_atlas: &mut [Option<ImageProxy>; 2],
     params: &RenderParams,
 ) -> (Recording, ResourceProxy) {
     render_encoding_full(scene.encoding(), resolver, shaders, image_atlas, params)
@@ -100,7 +94,7 @@ pub(crate) fn render_encoding_full(
     encoding: &Encoding,
     resolver: &mut Resolver,
     shaders: &FullShaders,
-    image_atlas: &mut Option<ImageProxy>,
+    image_atlas: &mut [Option<ImageProxy>; 2],
     params: &RenderParams,
 ) -> (Recording, ResourceProxy) {
     let mut render = Render::new();
@@ -137,7 +131,7 @@ impl Render {
         encoding: &Encoding,
         resolver: &mut Resolver,
         shaders: &FullShaders,
-        persistent_image_atlas: &mut Option<ImageProxy>,
+        persistent_image_atlas: &mut [Option<ImageProxy>; 2],
         params: &RenderParams,
         robust: bool,
     ) -> Recording {
@@ -157,50 +151,25 @@ impl Render {
                 data,
             ))
         };
-        let atlas_width = images.width.max(1);
-        let atlas_height = images.height.max(1);
-        let (image_atlas, atlas_proxy_action) = match persistent_image_atlas {
-            Some(proxy) if proxy.width == atlas_width && proxy.height == atlas_height => {
-                (*proxy, AtlasProxyAction::Reused)
+        let image_atlases = [ImageFormat::Rgba8, ImageFormat::Rgba16Float].map(|format| {
+            let index = usize::from(format == ImageFormat::Rgba16Float);
+            let images = &images[index];
+            let atlas = &mut persistent_image_atlas[index];
+            if images.width != 0
+                && atlas.is_some_and(|proxy| {
+                    proxy.width != images.width || proxy.height != images.height
+                })
+            {
+                recording.free_image(atlas.take().unwrap());
             }
-            Some(proxy) => {
-                recording.free_image(*proxy);
-                let new_proxy = ImageProxy::new(atlas_width, atlas_height, ImageFormat::Rgba8);
-                *persistent_image_atlas = Some(new_proxy);
-                (new_proxy, AtlasProxyAction::Resized)
+            let proxy = *atlas.get_or_insert_with(|| {
+                ImageProxy::new(images.width.max(1), images.height.max(1), format)
+            });
+            for (image, x, y) in images.images {
+                recording.write_image(proxy, *x, *y, image.clone());
             }
-            None => {
-                let proxy = ImageProxy::new(atlas_width, atlas_height, ImageFormat::Rgba8);
-                *persistent_image_atlas = Some(proxy);
-                (proxy, AtlasProxyAction::Created)
-            }
-        };
-        if !matches!(atlas_proxy_action, AtlasProxyAction::Reused)
-            || !images.images.is_empty()
-            || images.evicted != 0
-        {
-            if images.evicted == 0 {
-                log::debug!(
-                    "image atlas {}x{}: {:?}, {} upload(s)",
-                    atlas_width,
-                    atlas_height,
-                    atlas_proxy_action,
-                    images.images.len()
-                );
-            } else {
-                log::debug!(
-                    "image atlas {}x{}: {:?}, {} upload(s), {} eviction(s)",
-                    atlas_width,
-                    atlas_height,
-                    atlas_proxy_action,
-                    images.images.len(),
-                    images.evicted
-                );
-            }
-        }
-        for image in images.images {
-            recording.write_image(image_atlas, image.1, image.2, image.0.clone());
-        }
+            ResourceProxy::Image(proxy)
+        });
         let cpu_config =
             RenderConfig::new(&layout, params.width, params.height, &params.base_color);
         // HACK: The coarse workgroup counts is the number of active bins.
@@ -506,14 +475,19 @@ impl Render {
         recording.free_resource(draw_monoid_buf);
         recording.free_resource(bin_header_buf);
         recording.free_resource(path_buf);
-        let out_image = ImageProxy::new(params.width, params.height, ImageFormat::Rgba8);
+        let (out_format, blend_words_per_pixel) = match params.output {
+            RenderOutputFormat::SdrRgba8 => (ImageFormat::Rgba8, 1),
+            RenderOutputFormat::LinearRgba16Float => (ImageFormat::Rgba16Float, 2),
+        };
+        let out_image = ImageProxy::new(params.width, params.height, out_format);
         let blend_spill_buf = BufferProxy::new(
-            buffer_sizes.blend_spill.size_in_bytes().into(),
+            u64::from(buffer_sizes.blend_spill.size_in_bytes()) * blend_words_per_pixel,
             "vello.blend_spill",
         );
         self.fine_wg_count = Some(wg_counts.fine);
         self.fine_resources = Some(FineResources {
             aa_config: params.antialiasing_method,
+            output: params.output,
             config_buf,
             bump_buf,
             tile_buf,
@@ -522,7 +496,7 @@ impl Render {
             gradient_image,
             info_bin_data_buf,
             blend_spill_buf: ResourceProxy::Buffer(blend_spill_buf),
-            image_atlas: ResourceProxy::Image(image_atlas),
+            image_atlases,
             out_image,
         });
         if robust {
@@ -560,12 +534,20 @@ impl Render {
     pub fn record_fine(&mut self, shaders: &FullShaders, recording: &mut Recording) {
         let fine_wg_count = self.fine_wg_count.take().unwrap();
         let fine = self.fine_resources.take().unwrap();
+        let hdr = fine.output == RenderOutputFormat::LinearRgba16Float;
         match fine.aa_config {
             AaConfig::Area => {
-                recording.dispatch(
+                let fine_shader = if hdr {
+                    shaders
+                        .fine_area_hdr
+                        .expect("shaders not configured to support linear HDR with AA mode: area")
+                } else {
                     shaders
                         .fine_area
-                        .expect("shaders not configured to support AA mode: area"),
+                        .expect("shaders not configured to support AA mode: area")
+                };
+                recording.dispatch(
+                    fine_shader,
                     fine_wg_count,
                     [
                         fine.config_buf,
@@ -575,7 +557,8 @@ impl Render {
                         fine.blend_spill_buf,
                         ResourceProxy::Image(fine.out_image),
                         fine.gradient_image,
-                        fine.image_atlas,
+                        fine.image_atlases[0],
+                        fine.image_atlases[1],
                     ],
                 );
             }
@@ -589,11 +572,17 @@ impl Render {
                     let buf = recording.upload("vello.mask_lut", mask_lut);
                     self.mask_buf = Some(buf.into());
                 }
-                let fine_shader = match fine.aa_config {
-                    AaConfig::Msaa16 => shaders
+                let fine_shader = match (hdr, fine.aa_config) {
+                    (true, AaConfig::Msaa16) => shaders.fine_msaa16_hdr.expect(
+                        "shaders not configured to support linear HDR with AA mode: msaa16",
+                    ),
+                    (true, AaConfig::Msaa8) => shaders
+                        .fine_msaa8_hdr
+                        .expect("shaders not configured to support linear HDR with AA mode: msaa8"),
+                    (false, AaConfig::Msaa16) => shaders
                         .fine_msaa16
                         .expect("shaders not configured to support AA mode: msaa16"),
-                    AaConfig::Msaa8 => shaders
+                    (false, AaConfig::Msaa8) => shaders
                         .fine_msaa8
                         .expect("shaders not configured to support AA mode: msaa8"),
                     _ => unreachable!(),
@@ -609,7 +598,8 @@ impl Render {
                         fine.blend_spill_buf,
                         ResourceProxy::Image(fine.out_image),
                         fine.gradient_image,
-                        fine.image_atlas,
+                        fine.image_atlases[0],
+                        fine.image_atlases[1],
                         self.mask_buf.unwrap(),
                     ],
                 );

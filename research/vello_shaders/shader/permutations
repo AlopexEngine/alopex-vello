@@ -5,3 +5,6 @@ fine
 + fine_area
 + fine_msaa8: msaa msaa8
 + fine_msaa16: msaa msaa16
++ fine_area_hdr: linear_hdr
++ fine_msaa8_hdr: msaa msaa8 linear_hdr
++ fine_msaa16_hdr: msaa msaa16 linear_hdr

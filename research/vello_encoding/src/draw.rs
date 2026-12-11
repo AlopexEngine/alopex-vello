@@ -21,6 +21,9 @@ impl DrawTag {
     /// Color fill.
     pub const COLOR: Self = Self(0x44);
 
+    /// Extended-range color fill.
+    pub const COLOR_F32: Self = Self(0x50); // info: 1, scene: 4 (premultiplied scene-linear f32 RGBA)
+
     /// Linear gradient fill.
     pub const LINEAR_GRADIENT: Self = Self(0x114);
 
@@ -114,6 +117,14 @@ impl<CS: ColorSpace> From<PremulColor<CS>> for DrawColor {
     }
 }
 
+/// Draw data for an extended-range solid color.
+#[derive(Clone, Copy, Debug, Default, Zeroable, Pod)]
+#[repr(C)]
+pub struct DrawColorF32 {
+    /// Premultiplied linear sRGB components. Values outside `[0, 1]` are preserved.
+    pub rgba: [f32; 4],
+}
+
 /// Draw data for a linear gradient.
 #[derive(Clone, Copy, Debug, Default, Zeroable, Pod)]
 #[repr(C)]
@@ -164,8 +175,8 @@ pub struct DrawImage {
     pub xy: u32,
     /// Packed image dimensions.
     pub width_height: u32,
-    /// Packed quality, extend mode and 8-bit alpha (bits `qqxxyyaaaaaaaa`,
-    /// 18 unused prefix bits).
+    /// The low 16 bits store format, alpha type, quality, extend modes, and opacity.
+    /// The resolver sets bit 16 for a premultiplied linear FP16 atlas image.
     pub sample_alpha: u32,
 }
 
